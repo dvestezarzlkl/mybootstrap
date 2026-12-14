@@ -1,6 +1,7 @@
 """Repository quality gates for Python 3.6 syntax, pydoc, and type annotations."""
 
 import ast
+import sys
 import unittest
 from pathlib import Path
 from typing import Iterable, List
@@ -34,7 +35,10 @@ class QualityGateTests(unittest.TestCase):
         for path in SOURCE_FILES:
             source = path.read_text(encoding="utf-8")
             try:
-                ast.parse(source, filename=str(path), feature_version=(3, 6))
+                if sys.version_info[:2] == (3, 6):
+                    ast.parse(source, filename=str(path))
+                else:
+                    ast.parse(source, filename=str(path), feature_version=(3, 6))
             except SyntaxError as exc:
                 self.fail("{} is not Python 3.6 compatible: {}".format(path, exc))
 
