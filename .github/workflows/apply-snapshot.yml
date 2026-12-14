@@ -17,7 +17,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Reconstruct and verify snapshot
+      - name: Reconstruct, patch and verify snapshot
         shell: bash
         run: |
           set -euo pipefail
@@ -30,6 +30,61 @@ jobs:
           fi
           find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
           tar -xzf /tmp/mybootstrap-snapshot.tar.gz -C .
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("mybootstrap/common.py")
+          s = p.read_text(encoding="utf-8")
+          replacements = [
+              (
+                  "    owner_uid: int = 0,\n    owner_gid: int = 0,",
+                  "    owner_uid: Optional[int] = None,\n    owner_gid: Optional[int] = None,",
+              ),
+              (
+                  '    """Atomically replace a regular text file with explicit permissions.\n\n'
+                  '    Args:\n'
+                  '        path: Destination path.\n'
+                  '        data: UTF-8 text content.\n'
+                  '        mode: POSIX file mode applied before replacement.\n'
+                  '        owner_uid: Numeric owner UID.\n'
+                  '        owner_gid: Numeric owner GID.\n',
+                  '    """Atomically replace a regular text file with controlled ownership.\n\n'
+                  '    Existing files keep their owner/group unless an explicit UID/GID is supplied.\n'
+                  '    New files inherit the effective process identity by default.  Bootstrap runs as\n'
+                  '    root, while this default also keeps unit tests safe under an unprivileged user.\n\n'
+                  '    Args:\n'
+                  '        path: Destination path.\n'
+                  '        data: UTF-8 text content.\n'
+                  '        mode: POSIX file mode applied before replacement.\n'
+                  '        owner_uid: Optional explicit numeric owner UID.\n'
+                  '        owner_gid: Optional explicit numeric owner GID.\n',
+              ),
+              (
+                  '    if path.is_symlink():\n'
+                  '        raise RuntimeError("Refusing to overwrite symlink: {}".format(path))\n'
+                  '    path.parent.mkdir(parents=True, exist_ok=True)',
+                  '    if path.is_symlink():\n'
+                  '        raise RuntimeError("Refusing to overwrite symlink: {}".format(path))\n'
+                  '    existing = path.stat() if path.exists() else None\n'
+                  '    target_uid = owner_uid if owner_uid is not None else (existing.st_uid if existing else os.geteuid())\n'
+                  '    target_gid = owner_gid if owner_gid is not None else (existing.st_gid if existing else os.getegid())\n'
+                  '    path.parent.mkdir(parents=True, exist_ok=True)',
+              ),
+              (
+                  '        os.chown(temporary, owner_uid, owner_gid)\n'
+                  '        os.replace(temporary, str(path))',
+                  '        temporary_stat = os.stat(temporary)\n'
+                  '        if temporary_stat.st_uid != target_uid or temporary_stat.st_gid != target_gid:\n'
+                  '            os.chown(temporary, target_uid, target_gid)\n'
+                  '        os.replace(temporary, str(path))',
+              ),
+          ]
+          for old, new in replacements:
+              if s.count(old) != 1:
+                  raise SystemExit("common.py patch precondition failed")
+              s = s.replace(old, new)
+          p.write_text(s, encoding="utf-8")
+          PY
+          test "$(git hash-object mybootstrap/common.py)" = "d9d25495fa87ea27660ac9bb238365eb904abcc6"
           python3 -m compileall -q bootstrap.py postcheck.py mybootstrap tests assets/motd/95-mybootstrap
           python3 -m unittest discover -s tests -v
 
