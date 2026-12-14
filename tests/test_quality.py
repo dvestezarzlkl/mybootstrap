@@ -43,11 +43,18 @@ class QualityGateTests(unittest.TestCase):
         failures = []  # type: List[str]
         for path in SOURCE_FILES:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            if ast.get_docstring(tree) is None:
+            module_doc = ast.get_docstring(tree)
+            if module_doc is None or not module_doc.strip():
                 failures.append("{}: missing module docstring".format(path.relative_to(ROOT)))
+            for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
+                class_name = "{}:{} {}".format(path.relative_to(ROOT), cls.lineno, cls.name)
+                class_doc = ast.get_docstring(cls)
+                if class_doc is None or not class_doc.strip():
+                    failures.append("{} missing class docstring".format(class_name))
             for function in _python_functions(tree):
                 name = "{}:{} {}".format(path.relative_to(ROOT), function.lineno, function.name)
-                if ast.get_docstring(function) is None:
+                function_doc = ast.get_docstring(function)
+                if function_doc is None or not function_doc.strip():
                     failures.append("{} missing docstring".format(name))
                 if function.returns is None:
                     failures.append("{} missing return annotation".format(name))
