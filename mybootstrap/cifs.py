@@ -96,9 +96,9 @@ for target in (\"/mnt/backups_all\", \"/mnt/home\"):
     if subprocess.run([\"mountpoint\", \"-q\", target]).returncode != 0:
         continue
     try:
-        subprocess.run([\"/usr/bin/umount\", target], check=True, timeout=15)
+        subprocess.run([\"umount\", target], check=True, timeout=15)
     except Exception:
-        subprocess.run([\"/usr/bin/umount\", \"-l\", target], check=False, timeout=10)
+        subprocess.run([\"umount\", \"-l\", target], check=False, timeout=10)
 """
 
 
@@ -141,14 +141,14 @@ def configure_backup(state, backup_dir):
             print("Existing backup fstab entry preserved: {}".format(target))
             continue
         additions.append(render_entry(server, share, target, vpn_unit))
-    credential_refs = set()
+    credentials_refs = set()
     for target, row in rows.items():
         options = row[3].split(",")
         if any(opt.startswith(("password=", "pass=")) for opt in options):
             raise RuntimeError("Existing fstab contains inline CIFS password for {}".format(target))
         refs = [opt.split("=", 1)[1] for opt in options if opt.startswith("credentials=")]
         if len(refs) != 1:
-            raise RuntimeError("Existing CIFS entry has no single credentials= file: {}".format(target))
+            raise RuntimeError("Existing CIFS entry has no single credentials=file: {}".format(target))
         credentials_refs.add(refs[0])
         missing = [opt for opt in ("_netdev", "x-systemd.automount") if opt not in options]
         if missing:
