@@ -1,0 +1,46 @@
+name: apply verified typed snapshot
+
+on:
+  push:
+    branches:
+      - automation/rebuild-typed
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reconstruct and verify snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat .github/snapshot/part-* > /tmp/mybootstrap-snapshot.b64
+          base64 -d /tmp/mybootstrap-snapshot.b64 > /tmp/mybootstrap-snapshot.tar.gz
+          echo "9bbc26083fa5ed441d94f23de7e1d3018c4919fa14cb73a18ce317070578c241  /tmp/mybootstrap-snapshot.tar.gz" | sha256sum -c -
+          if tar -tzf /tmp/mybootstrap-snapshot.tar.gz | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "Unsafe snapshot path" >&2
+            exit 1
+          fi
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+          tar -xzf /tmp/mybootstrap-snapshot.tar.gz -C .
+          python3 -m compileall -q bootstrap.py postcheck.py mybootstrap tests assets/motd/95-mybootstrap
+          python3 -m unittest discover -s tests -v
+
+      - name: Commit verified tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --check
+          git diff --cached --quiet && exit 0
+          git commit -m "Rebuild bootstrap from verified typed snapshot"
+          git push origin HEAD:automation/rebuild-typed
