@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from __future__ import print_function
+"""Fast local-only dynamic MOTD for mybootstrap-managed Ubuntu servers."""
 
 import json
 import os
@@ -7,39 +7,77 @@ import platform
 import socket
 import subprocess
 from pathlib import Path
+from typing import Dict, List
 
 
-def cmd(argv):
+def command(argv: List[str]) -> str:
+    """Run a short local command and return stdout without delaying login.
+
+    Args:
+        argv: Exact command argument vector.
+
+    Returns:
+        Stripped stdout, or an empty string on timeout/failure.
+    """
     try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=1.5)
-        return p.stdout.strip() if p.returncode == 0 else ""
-    except Exception:
+        environment = os.environ.copy()
+        environment["LC_ALL"] = "C"
+        environment["LANG"] = "C"
+        process = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+            timeout=1.5,
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return ""
+    return process.stdout.strip() if process.returncode == 0 else ""
 
 
-def human_bytes(value):
-    value = float(value)
+def human_bytes(value: float) -> str:
+    """Format a byte count using binary units.
+
+    Args:
+        value: Byte count.
+
+    Returns:
+        Compact human-readable size.
+    """
+    size = float(value)
     for unit in ("B", "K", "M", "G", "T"):
-        if value < 1024.0 or unit == "T":
-            return "{:.1f}{}".format(value, unit)
-        value /= 1024.0
+        if size < 1024.0 or unit == "T":
+            return "{:.1f}{}".format(size, unit)
+        size /= 1024.0
+    return "?"
 
 
-def meminfo():
-    data = {}
+def meminfo() -> Dict[str, int]:
+    """Read selected Linux memory counters from ``/proc/meminfo``.
+
+    Returns:
+        Mapping of counter name to bytes.
+    """
+    result = {}  # type: Dict[str, int]
     try:
-        for raw in Path("/proc/meminfo").read_text().splitlines():
+        for raw in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             key, value = raw.split(":", 1)
-            data[key] = int(value.strip().split()[0]) * 1024
-    except Exception:
-        pass
-    return data
+            result[key] = int(value.strip().split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return {}
+    return result
 
 
-def uptime():
+def uptime_text() -> str:
+    """Return system uptime as days/hours/minutes.
+
+    Returns:
+        Compact uptime string.
+    """
     try:
-        seconds = int(float(Path("/proc/uptime").read_text().split()[0]))
-    except Exception:
+        seconds = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+    except (OSError, ValueError, IndexError):
         return "?"
     days, seconds = divmod(seconds, 86400)
     hours, seconds = divmod(seconds, 3600)
@@ -47,104 +85,157 @@ def uptime():
     return "{}d {}h {}m".format(days, hours, minutes)
 
 
-def os_name():
-    data = {}
+def os_name() -> str:
+    """Return PRETTY_NAME from os-release with a platform fallback.
+
+    Returns:
+        Human-readable operating-system name.
+    """
     try:
-        for raw in Path("/etc/os-release").read_text().splitlines():
-            if "=" in raw:
-                k, v = raw.split("=", 1)
-                data[k] = v.strip('"')
-    except Exception:
+        for raw in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+            if raw.startswith("PRETTY_NAME="):
+                return raw.split("=", 1)[1].strip().strip('"')
+    except OSError:
         pass
-    return data.get("PRETTY_NAME", platform.system())
+    return platform.system()
 
 
-def cpu_model():
+def cpu_model() -> str:
+    """Return the first CPU model/hardware description from procfs.
+
+    Returns:
+        CPU model string or architecture fallback.
+    """
     try:
-        rows = Path("/proc/cpuinfo").read_text(errors="replace").splitlines()
-        for key in ("model name", "hardware"):
+        rows = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines()
+        for prefix in ("model name", "Hardware"):
             for raw in rows:
-                if raw.lower().startswith(key) and ":" in raw:
+                if raw.lower().startswith(prefix.lower()) and ":" in raw:
                     return raw.split(":", 1)[1].strip()
-    except Exception:
+    except OSError:
         pass
     return platform.machine()
 
 
-def addresses():
-    text = cmd(["ip", "-j", "addr", "show"])
-    result = []
+def interfaces() -> List[str]:
+    """Return compact non-loopback interface/address lines.
+
+    Returns:
+        Strings in ``interface: address/prefix`` form.
+    """
+    text = command(["ip", "-j", "addr", "show"])
+    if not text:
+        return []
     try:
-        rows = json.loads(text or "[]")
-        for row in rows:
-            if row.get("ifname") == "lo":
-                continue
-            vals = []
-            for addr in row.get("addr_info", []):
-                local = addr.get("local")
-                if local and not local.startswith("fe80:"):
-                    vals.append("{}/{}".format(local, addr.get("prefixlen")))
-            if vals:
-                result.append("{}: {}".format(row.get("ifname"), ", ".join(vals)))
-    except Exception:
-        pass
+        rows = json.loads(text)
+    except ValueError:
+        return []
+    result = []  # type: List[str]
+    for row in rows:
+        if row.get("ifname") == "lo":
+            continue
+        values = []  # type: List[str]
+        for address in row.get("addr_info", []):
+            local = address.get("local")
+            prefix = address.get("prefixlen")
+            if local and not str(local).startswith("fe80:"):
+                values.append("{}/{}".format(local, prefix))
+        if values:
+            result.append("{}: {}".format(row.get("ifname"), ", ".join(values)))
     return result
 
 
-def main():
-    mem = meminfo()
-    total = mem.get("MemTotal", 0)
-    avail = mem.get("MemAvailable", mem.get("MemFree", 0))
-    swap_total = mem.get("SwapTotal", 0)
-    swap_free = mem.get("SwapFree", 0)
-    st = os.statvfs("/")
-    disk_total = st.f_blocks * st.f_frsize
-    disk_free = st.f_bavail * st.f_frsize
+def ssh_ports() -> List[str]:
+    """Return effective sshd port directives.
+
+    Returns:
+        Unique configured SSH port strings.
+    """
+    result = []  # type: List[str]
+    for raw in command(["sshd", "-T"]).splitlines():
+        if raw.startswith("port "):
+            value = raw.split()[1]
+            if value not in result:
+                result.append(value)
+    return result
+
+
+def sysapps_version() -> str:
+    """Read the installed SysApps release version without importing the app.
+
+    Returns:
+        Release version or installation status text.
+    """
+    release = Path("/opt/sys_apps/release.json")
+    if not release.exists():
+        return "not installed"
+    try:
+        data = json.loads(release.read_text(encoding="utf-8"))
+        return str(data.get("version") or "installed")
+    except (OSError, ValueError):
+        return "installed"
+
+
+def main() -> int:
+    """Print the complete local system summary.
+
+    Returns:
+        Always zero; MOTD must never block login because of diagnostics.
+    """
+    memory = meminfo()
+    total = memory.get("MemTotal", 0)
+    available = memory.get("MemAvailable", memory.get("MemFree", 0))
+    swap_total = memory.get("SwapTotal", 0)
+    swap_free = memory.get("SwapFree", 0)
+    disk = os.statvfs("/")
+    disk_total = disk.f_blocks * disk.f_frsize
+    disk_free = disk.f_bavail * disk.f_frsize
     try:
         load = os.getloadavg()
-        load_text = "{:.2f} {:.2f} {:.2f}".format(*load)
-    except Exception:
+        load_text = "{:.2f} {:.2f} {:.2f}".format(load[0], load[1], load[2])
+    except OSError:
         load_text = "?"
-    fqdn = socket.getfqdn()
-    tz = cmd(["timedatectl", "show", "-p", "Timezone", "--value"])
-    sync = cmd(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
-    ufw = cmd(["ufw", "status"])
+
+    timezone = command(["timedatectl", "show", "-p", "Timezone", "--value"]) or "?"
+    ntp = command(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]) or "?"
+    ufw = command(["ufw", "status"])
     ufw_state = "active" if ufw.startswith("Status: active") else "inactive/unknown"
-    ssh_ports = []
-    sshd = cmd(["sshd", "-T"])
-    for raw in sshd.splitlines():
-        if raw.startswith("port "):
-            port = raw.split()[1]
-            if port.isdigit() and port not in ssh_ports:
-                ssh_ports.append(port)
-    sysapps = "not installed"
-    release = Path("/opt/sys_apps/release.json")
-    if release.exists():
-        try:
-            sysapps = json.loads(release.read_text()).get("version", "installed")
-        except Exception:
-            sysapps = "installed"
+    aa_enabled = subprocess.run(
+        ["aa-status", "--enabled"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0 if Path("/usr/sbin/aa-status").exists() else False
+    failed = command(["systemctl", "--failed", "--no-legend", "--plain"])
+    failed_count = len([line for line in failed.splitlines() if line.strip()]) if failed else 0
+
+    print("")
     print("+----------------------------- SERVER INFO -----------------------------+")
-    print(" Host:     {}".format(fqdn))
-    print(" OS:       {} / kernel {}".format(os_name(), platform.release()))
-    print(" Uptime:   {}".format(uptime()))
-    print(" CPU:      {} ({} logical cores)".format(cpu_model(), os.cpu_count() or "?"))
-    print(" Load:     {} (1m/5m/15m)".format(load_text))
-    print(" Memory:   {} total / {} available".format(human_bytes(total), human_bytes(avail)))
-    print(" Swap:     {} total / {} free".format(human_bytes(swap_total), human_bytes(swap_free)))
-    print(" Root FS:  {} total / {} free".format(human_bytes(disk_total), human_bytes(disk_free)))
-    print(" Time:     {} / NTP synchronized={}".format(tz or "?", sync or "?"))
-    print(" Security: UFW {} / SSH listener {}".format(ufw_state, ",".join(ssh_ports) if ssh_ports else "not detected"))
-    print(" SysApps:  {}".format(sysapps))
+    print(" Host:       {}".format(socket.getfqdn()))
+    print(" OS:         {} / kernel {}".format(os_name(), platform.release()))
+    print(" Uptime:     {}".format(uptime_text()))
+    print(" CPU:        {} ({} logical cores)".format(cpu_model(), os.cpu_count() or "?"))
+    print(" Load:       {} (1m/5m/15m)".format(load_text))
+    print(" Memory:     {} total / {} available".format(human_bytes(total), human_bytes(available)))
+    print(" Swap:       {} total / {} free".format(human_bytes(swap_total), human_bytes(swap_free)))
+    print(" Root FS:    {} total / {} free".format(human_bytes(disk_total), human_bytes(disk_free)))
+    print(" Time:       {} / NTP synchronized={}".format(timezone, ntp))
+    print(" Security:   UFW {} / AppArmor {} / SSH {}".format(
+        ufw_state,
+        "enabled" if aa_enabled else "disabled/unknown",
+        ",".join(ssh_ports()) or "?",
+    ))
+    print(" SysApps:    {} / failed units {}".format(sysapps_version(), failed_count))
     print(" Interfaces:")
-    rows = addresses()
+    rows = interfaces()
     if rows:
         for row in rows:
-            print("   " + row)
+            print("   {}".format(row))
     else:
         print("   unavailable")
     print("+------------------------------------------------------------------------+")
+    print("")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,10 +1,10 @@
-: ----- Administration
+: ----- Sprava serveru
 
 N. SysApps
     sys_apps
     read -p "Enter..."
 
-I. Server MOTD / system summary
+I. Info o systemu (MOTD)
     /etc/update-motd.d/95-mybootstrap
     read -p "Enter..."
 
@@ -12,36 +12,41 @@ F. UFW status
     ufw status verbose
     read -p "Enter..."
 
-E. Failed systemd units
+E. Chybove systemd jednotky
     systemctl --failed --no-pager
     read -p "Enter..."
 
-J. Critical journal messages (current boot)
-    journalctl -b -p warning --no-pager -n 100
+J. Posledni warning/error zpravy journalu
+    journalctl -b -p warning --no-pager -n 150
     read -p "Enter..."
 
-: ----- Network
+: ----- Sit a procesy
 
-1. htop
+1. htop - spravce procesu
     htop
 
-2. bmon
+2. bmon - sitovy tok
     bmon
 
-3. iftop
+3. iftop - sitovy tok podle spojeni
     iftop -P -o 2s
 
-4. nethogs
+4. nethogs - procesy vs data
     nethogs
 
-5. iotop
-    iotop
+5. iotop - disky
+    if command -v iotop-c >/dev/null 2>&1; then iotop-c; else iotop; fi
 
-6. Listening sockets
-    ss -tulpen
+6. lsblk - blokova zarizeni
+    lsblk -o NAME,TYPE,SIZE,FSTYPE,FSVER,UUID,PTUUID,MOUNTPOINTS 2>/dev/null || lsblk -o NAME,TYPE,SIZE,FSTYPE,UUID,MOUNTPOINT
     read -p "Enter..."
 
-7. IP addresses and routes
+7. ss - naslouchajici porty (volitelny filtr)
+    read -p "Port nebo cast nazvu (prazdne = vse): " filter
+    if [ -z "$filter" ]; then ss -tulpen; else ss -tulpen | grep -i -- "$filter"; fi
+    read -p "Enter..."
+
+8. IP adresy a routy
     ip -br addr
     echo
     ip route
@@ -49,27 +54,28 @@ J. Critical journal messages (current boot)
     ip -6 route
     read -p "Enter..."
 
-: ----- Storage
+: ----- Disk / pamet
 
-D. Disks / mounts
-    lsblk -o NAME,TYPE,SIZE,FSTYPE,FSVER,UUID,PTUUID,MOUNTPOINTS
-    echo
+D. Disky a mounty
     df -hT
+    echo
+    findmnt
     read -p "Enter..."
 
-S. Swap
+S. Pamet a swap
     free -h
     echo
     swapon --show
     read -p "Enter..."
 
-: ----- Compression
+: ----- Komprese
 
-Z. Compress selected file with zstd
++ t r
+Z. Komprimuj vybrany soubor do Zstd
     zstd -T0 -- "%f"
     read -p "Enter..."
 
-X. Compress current directory to tar.zst
-    name="$(basename "%d")"
-    tar -C "$(dirname "%d")" -I 'zstd -T0' -cf "${name}.tar.zst" "$name"
++ t d
+X. Komprimuj vybrany adresar do tar.zst
+    d="%d"; p="$(dirname "$d")"; n="$(basename "$d")"; tar -C "$p" -I 'zstd -T0' -cf "$p/$n.tar.zst" "$n"
     read -p "Enter..."

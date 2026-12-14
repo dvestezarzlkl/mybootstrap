@@ -1,69 +1,170 @@
-import base64
-import unittest
+"""Focused unit tests for deterministic, non-mutating mybootstrap helpers."""
 
-from mybootstrap.cifs import parse_fstab, render_entry
+import ast
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
 from mybootstrap.common import validate_fqdn, validate_port, validate_profile_name
 from mybootstrap.openvpn import validate_onefile
 from mybootstrap.samba import render_config
-from mybootstrap.system import _comment_global_ports
+from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple
 
 
 class ValidationTests(unittest.TestCase):
-    def test_fqdn_requires_subdomain(self):
-        self.assertEqual(validate_fqdn("host.example.com"), "host.example.com")
-        with self.assertRaises(ValueError):
-            validate_fqdn("example.com")
-        with self.assertRaises(ValueError):
-            validate_fqdn("bad_name.example.com")
+    """Verify operator input validation contracts."""
 
-    def test_ssh_port(self):
+    def test_fqdn_requires_subdomain(self) -> None:
+        """Require at least three valid DNS labels."""
+        self.assertEqual(validate_fqdn("Gitea.ZLKL.Tech."), "gitea.zlkl.tech")
+        with self.assertRaises(ValueError):
+            validate_fqdn("zlkl.tech")
+        with self.assertRaises(ValueError):
+            validate_fqdn("bad_name.zlkl.tech")
+
+    def test_ssh_port_is_non_privileged(self) -> None:
+        """Reject port 22, privileged ports, and out-of-range values."""
         self.assertEqual(validate_port("2222"), 2222)
-        for value in ("22", "1000", "70000"):
+        for value in ("22", "1000", "65536"):
             with self.assertRaises(ValueError):
                 validate_port(value)
 
-    def test_profile_name(self):
+    def test_openvpn_profile_name_is_systemd_safe(self) -> None:
+        """Allow expected instance names and reject traversal-like input."""
         self.assertEqual(validate_profile_name("zlkl-main"), "zlkl-main")
         with self.assertRaises(ValueError):
             validate_profile_name("../bad")
 
-    def test_onefile_profile(self):
-        text = "client\nremote vpn.example.com 1194\n<ca>\nCA\n</ca>\n<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n"
+
+class OpenVpnTests(unittest.TestCase):
+    """Verify one-file OpenVPN validation without starting a VPN."""
+
+    def test_valid_inline_client_profile(self) -> None:
+        """Accept a self-contained certificate client profile."""
+        text = """client
+remote vpn.example.com 1194
+<ca>
+CA
+</ca>
+<cert>
+CERT
+</cert>
+<key>
+KEY
+</key>
+"""
         self.assertEqual(validate_onefile(text), [])
+
+    def test_external_secret_file_is_rejected(self) -> None:
+        """Reject external key references in a pasted one-file profile."""
         with self.assertRaises(ValueError):
-            validate_onefile("client\nremote vpn.example.com\nca /tmp/ca.crt\n")
+            validate_onefile("client\nremote vpn.example.com 1194\nkey /tmp/client.key\n")
+
+    def test_interactive_auth_user_pass_is_rejected(self) -> None:
+        """Reject an unattended systemd profile that would block on credentials."""
         with self.assertRaises(ValueError):
-            validate_onefile("client\nremote vpn.example.com\nauth-user-pass\n")
+            validate_onefile("client\nremote vpn.example.com 1194\nauth-user-pass\n")
+
+    def test_executable_hooks_are_reported(self) -> None:
+        """Return executable hooks for explicit operator approval."""
+        hooks = validate_onefile("client\nremote vpn.example.com 1194\nup /root/hook.sh\n")
+        self.assertEqual(hooks, ["up"])
 
 
-    def test_samba_is_vpn_bound(self):
-        conf = render_config("host.example.com", "tun0", "10.8.88.0/23", "dvestezar")
-        self.assertIn("bind interfaces only = yes", conf)
-        self.assertIn("interfaces = lo tun0 10.8.88.0/23", conf)
-        self.assertIn("hosts deny = ALL", conf)
-        self.assertIn("valid users = dvestezar", conf)
-        self.assertNotIn("valid users = root", conf)
-        self.assertIn("force user = root", conf)
+class SambaTests(unittest.TestCase):
+    """Verify VPN binding and root-share identity invariants."""
 
-    def test_comment_global_ssh_port_preserves_match_scope(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as td:
-            cfg = Path(td) / "sshd_config"
-            backup = Path(td) / "backup"
-            cfg.write_text("Port 22\nPermitRootLogin yes\nMatch User test\n  Port 2200\n")
-            _comment_global_ports(cfg, backup)
-            text = cfg.read_text()
-            self.assertIn("# mybootstrap disabled previous: Port 22", text)
-            self.assertIn("  Port 2200", text)
+    def test_rendered_config_is_vpn_bound(self) -> None:
+        """Bind only to loopback/VPN and map dvestezar to Unix root."""
+        config = render_config("gitea.zlkl.tech", "tun0", "10.8.88.0/23")
+        self.assertIn("bind interfaces only = yes", config)
+        self.assertIn("interfaces = lo tun0 10.8.88.0/23", config)
+        self.assertIn("hosts allow = 127.0.0.0/8 ::1 10.8.88.0/23", config)
+        self.assertIn("valid users = dvestezar", config)
+        self.assertIn("force user = root", config)
+        self.assertNotIn("valid users = root", config)
+        self.assertNotIn("ntlm auth = yes", config)
 
-    def test_fstab_parser_and_entry(self):
-        text = "//10.8.88.3/all /mnt/backups_all cifs credentials=/root/.backupsmbcred 0 0\n"
-        rows = parse_fstab(text)
-        self.assertEqual(rows["/mnt/backups_all"][0], "//10.8.88.3/all")
-        entry = render_entry("10.8.88.3", "home", "/mnt/home", "openvpn-client@zlkl.service")
-        self.assertIn("x-systemd.requires=openvpn-client@zlkl.service", entry)
+
+class CifsTests(unittest.TestCase):
+    """Verify fstab parsing and systemd VPN dependency rendering."""
+
+    def test_entry_uses_automount_and_vpn_dependency(self) -> None:
+        """Render noauto/nofail automount with exact OpenVPN Requires dependency."""
+        entry = render_entry(
+            "10.8.88.3",
+            "home",
+            "/mnt/home",
+            "openvpn-client@zlkl.service",
+        )
         self.assertIn("x-systemd.automount", entry)
+        self.assertIn("x-systemd.mount-timeout=30s", entry)
+        self.assertIn("x-systemd.requires=openvpn-client@zlkl.service", entry)
+        self.assertIn("credentials=/root/.backupsmbcred", entry)
+
+
+    def test_exact_mountpoint_query_uses_findmnt_m(self) -> None:
+        """Use findmnt -M so an unmounted directory is not mistaken for rootfs."""
+        completed = subprocess.CompletedProcess(["findmnt"], 1, "", "")
+        with mock.patch("mybootstrap.cifs.run", return_value=completed) as mocked_run:
+            self.assertIsNone(_mounted_source("/mnt/home"))
+        argv = mocked_run.call_args[0][0]
+        self.assertIn("-M", argv)
+        self.assertNotIn("-T", argv)
+
+    def test_legacy_shutdown_script_is_typed_python36(self) -> None:
+        """Keep the generated Ubuntu 18 shutdown helper typed and Python 3.6-safe."""
+        source = _legacy_shutdown_script()
+        tree = ast.parse(source) if sys.version_info[:2] == (3, 6) else ast.parse(source, feature_version=(3, 6))
+        functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+        self.assertTrue(functions)
+        for function in functions:
+            self.assertIsNotNone(ast.get_docstring(function))
+            self.assertIsNotNone(function.returns)
+
+    def test_duplicate_managed_mount_is_rejected(self) -> None:
+        """Reject ambiguous duplicate fstab ownership of one managed path."""
+        text = "//10.8.88.3/home /mnt/home cifs x 0 0\n//10.8.88.3/home /mnt/home cifs y 0 0\n"
+        with self.assertRaises(RuntimeError):
+            parse_fstab(text)
+
+
+class SshTests(unittest.TestCase):
+    """Verify legacy main-config rewriting remains outside Match blocks."""
+
+    def test_rewrite_preserves_match_scope(self) -> None:
+        """Disable only global directives and insert the managed block before Match."""
+        original = "Port 22\nPermitRootLogin yes\nMatch User test\n  X11Forwarding no\n"
+        rewritten = _rewrite_global_sshd_directives(original, 2222)
+        self.assertIn("Port 2222", rewritten)
+        self.assertIn("# mybootstrap disabled previous: Port 22", rewritten)
+        self.assertIn("Match User test\n  X11Forwarding no", rewritten)
+        self.assertLess(rewritten.index("Port 2222"), rewritten.index("Match User test"))
+
+
+    def test_comment_global_directives_does_not_touch_match_scope(self) -> None:
+        """Neutralize old global SSH policy while preserving per-Match directives."""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sshd.conf"
+            backup = Path(temporary) / "backup"
+            path.write_text("Port 22\nPermitRootLogin yes\nMatch User test\n  Port 2200\n", encoding="utf-8")
+            _comment_global_sshd_directives(
+                path,
+                backup,
+                set(["port", "permitrootlogin"]),
+            )
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("# mybootstrap disabled previous: Port 22", text)
+            self.assertIn("# mybootstrap disabled previous: PermitRootLogin yes", text)
+            self.assertIn("Match User test\n  Port 2200", text)
+
+    def test_release_version_sort_key(self) -> None:
+        """Sort semantic numeric SysApps tags rather than lexical strings."""
+        self.assertGreater(_version_tuple("sys-apps-v2.25.10"), _version_tuple("sys-apps-v2.25.9"))
 
 
 if __name__ == "__main__":

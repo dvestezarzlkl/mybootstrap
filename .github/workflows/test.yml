@@ -1,19 +1,30 @@
 name: test
+
 on:
   push:
   pull_request:
+
 permissions:
   contents: read
+
 jobs:
-  unit:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.8", "3.12"]
+  python36:
+    name: Python 3.6 compatibility
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile on Python 3.6
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src python:3.6.15-slim-buster python -m compileall -q bootstrap.py postcheck.py mybootstrap tests assets/motd/95-mybootstrap
+      - name: Test on Python 3.6
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src python:3.6.15-slim-buster python -m unittest discover -s tests -v
+
+  current:
+    name: Python 3.12
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - run: python -m compileall -q bootstrap.py mybootstrap tests
+          python-version: "3.12"
+      - run: python -m compileall -q bootstrap.py postcheck.py mybootstrap tests assets/motd/95-mybootstrap
       - run: python -m unittest discover -s tests -v

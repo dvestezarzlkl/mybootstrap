@@ -1,15 +1,36 @@
-from __future__ import print_function
+"""Base operating-system provisioning for mybootstrap.
+
+This module owns only one-time bootstrap tasks: packages, locale/time, hostname,
+MC/MOTD assets, initial SysApps installation, and the final pre-reboot SSH/UFW
+cut-over.  Ongoing administration belongs to SysApps after provisioning.
+"""
 
 import json
 import os
+import pwd
 import re
-import shutil
-import socket
 import stat
 import time
 from pathlib import Path
+from typing import Dict, List, Set, Tuple
 
-from .common import BACKUP_ROOT, apt_install, atomic_write, backup_file, command_exists, global_addresses, list_listen_ports, package_available, prompt_bool, resolve_addresses, run, safe_mkdir, service_active, service_exists, ssh_effective_ports, ubuntu_major
+from .common import (
+    BACKUP_ROOT,
+    apt_install,
+    atomic_write,
+    backup_file,
+    command_exists,
+    global_addresses,
+    listen_ports,
+    package_available,
+    prompt_bool,
+    resolve_addresses,
+    run,
+    service_active,
+    service_exists,
+    ssh_effective_ports,
+)
+
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -17,263 +38,640 @@ SYSAPPS_DIR = Path("/opt/sys_apps")
 SYSAPPS_REPO = "https://github.com/dvestezarzlkl/Dvestezar-Terminal-Manager-Debian-Based.git"
 
 
-def apt_update_and_packages():
+def create_backup_dir() -> Path:
+    """Create and return a unique root-only backup directory for this run.
+
+    Returns:
+        Newly-created path under ``/var/backups/mybootstrap``.
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidate = BACKUP_ROOT / stamp
+    suffix = 0
+    while candidate.exists():
+        suffix += 1
+        candidate = BACKUP_ROOT / "{}-{}".format(stamp, suffix)
+    candidate.mkdir(parents=True, mode=0o700)
+    os.chmod(str(candidate), 0o700)
+    return candidate
+
+
+def apt_update_and_packages() -> None:
+    """Refresh APT metadata and install the baseline diagnostic/admin packages."""
     run(["apt-get", "update"])
-    packages = ["ca-certificates", "curl", "wget", "git", "rsync", "unzip", "zstd", "mc", "htop", "bmon", "iftop", "nethogs", "net-tools", "dnsutils", "lsof", "tree", "ufw", "locales", "chrony"]
+    packages = [
+        "ca-certificates",
+        "curl",
+        "wget",
+        "git",
+        "rsync",
+        "unzip",
+        "zstd",
+        "mc",
+        "htop",
+        "bmon",
+        "iftop",
+        "nethogs",
+        "net-tools",
+        "dnsutils",
+        "lsof",
+        "tree",
+        "ufw",
+        "locales",
+        "chrony",
+        "apparmor-utils",
+    ]
     if package_available("iotop-c"):
         packages.append("iotop-c")
-    else:
+    elif package_available("iotop"):
         packages.append("iotop")
     apt_install(packages)
 
 
-def disable_automatic_updates(backup_dir):
-    periodic = Path("/etc/apt/apt.conf.d/99-mybootstrap-no-auto-upgrades")
-    backup_file(periodic, backup_dir)
-    atomic_write(periodic, 'APT::Periodic::Enable "0";\nAPT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Download-Upgradeable-Packages "0";\nAPT::Periodic::AutocleanInterval "0";\nAPT::Periodic::Unattended-Upgrade "0";\n', mode=0o644)
-    for unit in ("apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"):
+def disable_automatic_updates(backup_dir: Path) -> None:
+    """Disable automatic APT refresh/upgrade jobs while retaining manual APT use.
+
+    Args:
+        backup_dir: Per-run backup directory used before configuration changes.
+    """
+    config = Path("/etc/apt/apt.conf.d/99-mybootstrap-no-auto-upgrades")
+    backup_file(config, backup_dir)
+    atomic_write(
+        config,
+        """// Managed by mybootstrap: manual apt remains available.\n"
+        "APT::Periodic::Enable \"0\";\n"
+        "APT::Periodic::Update-Package-Lists \"0\";\n"
+        "APT::Periodic::Download-Upgradeable-Packages \"0\";\n"
+        "APT::Periodic::AutocleanInterval \"0\";\n"
+        "APT::Periodic::Unattended-Upgrade \"0\";\n""".replace('"\n        "', ""),
+        mode=0o644,
+    )
+    units = (
+        "apt-daily.timer",
+        "apt-daily.service",
+        "apt-daily-upgrade.timer",
+        "apt-daily-upgrade.service",
+        "unattended-upgrades.service",
+    )
+    for unit in units:
         if service_exists(unit):
             run(["systemctl", "disable", "--now", unit], check=False)
             run(["systemctl", "mask", unit], check=False)
 
 
-def configure_locale_time():
+def configure_locale_and_time() -> None:
+    """Configure Czech UTF-8 locale, Prague timezone, Chrony, and verify NTP.
+
+    Raises:
+        RuntimeError: If Chrony cannot report a synchronized source in the
+        bounded verification window.
+    """
     run(["locale-gen", "cs_CZ.UTF-8", "en_US.UTF-8"])
     run(["update-locale", "LANG=cs_CZ.UTF-8", "LANGUAGE=cs_CZ:cs"])
     run(["timedatectl", "set-timezone", "Europe/Prague"])
+
     if service_exists("systemd-timesyncd.service") and service_active("systemd-timesyncd.service"):
         run(["systemctl", "disable", "--now", "systemd-timesyncd.service"], check=False)
     if service_exists("chrony.service"):
         run(["systemctl", "enable", "--now", "chrony.service"])
-    deadline = time.time() + 20
-    synced = False
+
+    deadline = time.time() + 30.0
+    synchronized = False
+    last_tracking = ""
     while time.time() < deadline:
-        proc = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False)
-        if proc.stdout.strip().lower() == "yes":
-            synced = True
-            break
-        time.sleep(1)
-    print("NTP synchronized: {}".format("yes" if synced else "not yet"))
-    if command_exists("chronyc"):
-        proc = run(["chronyc", "tracking"], check=False)
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                if line.startswith(("Reference ID", "Stratum", "Leap status")):
-                    print("  " + line)
+        process = run(["chronyc", "tracking"], check=False)
+        last_tracking = process.stdout.strip()
+        if process.returncode == 0:
+            leap_normal = "Leap status     : Normal" in last_tracking
+            stratum_match = re.search(r"(?m)^Stratum\s*:\s*(\d+)\s*$", last_tracking)
+            if leap_normal and stratum_match and int(stratum_match.group(1)) > 0:
+                synchronized = True
+                break
+        time.sleep(1.0)
+    if not synchronized:
+        raise RuntimeError("Chrony did not synchronize in time:\n{}".format(last_tracking))
 
 
-def configure_hostname(fqdn, backup_dir):
+def configure_hostname(fqdn: str, backup_dir: Path) -> None:
+    """Set the system FQDN and maintain the conventional 127.0.1.1 hosts entry.
+
+    Args:
+        fqdn: Already-validated server FQDN.
+        backup_dir: Per-run backup directory.
+    """
     run(["hostnamectl", "set-hostname", fqdn])
     hosts = Path("/etc/hosts")
     backup_file(hosts, backup_dir)
-    text = hosts.read_text() if hosts.exists() else ""
-    short = fqdn.split(".", 1)[0]
-    lines = []
+    old = hosts.read_text(encoding="utf-8") if hosts.exists() else ""
+    short_name = fqdn.split(".", 1)[0]
+    result = []  # type: List[str]
     replaced = False
-    for raw in text.splitlines():
+    for raw in old.splitlines():
         if raw.strip().startswith("127.0.1.1"):
             if not replaced:
-                lines.append("127.0.1.1\t{} {}".format(fqdn, short))
+                result.append("127.0.1.1\t{} {}".format(fqdn, short_name))
                 replaced = True
             continue
-        lines.append(raw)
+        result.append(raw)
     if not replaced:
-        lines.append("127.0.1.1\t{} {}".format(fqdn, short))
-    atomic_write(hosts, "\n".join(lines).rstrip() + "\n", mode=0o644)
+        result.append("127.0.1.1\t{} {}".format(fqdn, short_name))
+    atomic_write(hosts, "\n".join(result).rstrip() + "\n", mode=0o644)
+
     dns = resolve_addresses(fqdn)
     local = global_addresses()
-    print("DNS addresses for {}: {}".format(fqdn, ", ".join(sorted(dns)) if dns else "none"))
-    print("Global local addresses: {}".format(", ".join(sorted(local)) if local else "none"))
-    if dns and local and not (dns & local):
-        print("WARNING: DNS A/AAAA does not currently match a global address on this server.")
+    print("DNS A/AAAA for {}: {}".format(fqdn, ", ".join(sorted(dns)) if dns else "none"))
+    print("Global addresses on host: {}".format(", ".join(sorted(local)) if local else "none"))
+    if not dns:
+        print("WARNING: FQDN currently does not resolve.")
+    elif local and not (dns & local):
+        print("WARNING: DNS does not currently point to a global address on this host.")
 
 
-def configure_root_shell():
-    import pwd
+def configure_root_shell() -> None:
+    """Ensure the root account uses ``/bin/bash`` as its login shell."""
     info = pwd.getpwnam("root")
     if info.pw_shell != "/bin/bash":
         run(["chsh", "-s", "/bin/bash", "root"])
 
 
-def maybe_enable_contabo_ipv6(state):
+def maybe_enable_contabo_ipv6(state: Dict[str, object]) -> Dict[str, object]:
+    """Run Contabo's vendor IPv6 helper when available and IPv6 is still absent.
+
+    Args:
+        state: Non-secret bootstrap state mapping.
+
+    Returns:
+        The same mapping updated with reboot/IPv6 intent flags when applicable.
+    """
     if not command_exists("enable_ipv6"):
         return state
-    have_v6 = any(":" in addr for addr in global_addresses())
-    if have_v6:
-        print("Global IPv6 already present; Contabo enable_ipv6 not needed.")
+    have_global_v6 = any(":" in address for address in global_addresses())
+    if have_global_v6:
+        print("Global IPv6 already present; Contabo enable_ipv6 is not required.")
         return state
-    if prompt_bool("Contabo enable_ipv6 command detected. Run it?", default=True):
+    if prompt_bool("Contabo enable_ipv6 detected. Enable IPv6 now?", default=True):
         run(["enable_ipv6"])
         state["contabo_ipv6_requested"] = True
         state["reboot_required"] = True
+        print("Contabo IPv6 activation staged; Contabo requires a reboot to apply it.")
     return state
 
 
-def install_mc_assets(backup_dir):
-    target = Path("/root/.config/mc")
-    target.mkdir(parents=True, exist_ok=True)
+def install_mc_assets(backup_dir: Path) -> None:
+    """Install the cleaned root Midnight Commander menu and the supplied panels.
+
+    Args:
+        backup_dir: Per-run backup directory used to preserve existing MC files.
+    """
+    target_dir = Path("/root/.config/mc")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(target_dir), 0o700)
     for name in ("menu", "panels.ini"):
-        src = ASETS / "mc" / name
-        dst = target / name
-        backup_file(dst, backup_dir)
-        atomic_write(dst, src.read_text(), mode=0o600)
+        source = ASSETS / "mc" / name
+        target = target_dir / name
+        backup_file(target, backup_dir)
+        atomic_write(target, source.read_text(encoding="utf-8"), mode=0o600)
 
 
-def install_motd(backup_dir):
+def install_motd(backup_dir: Path) -> None:
+    """Install a fast local-only MOTD and disable noisy stock dynamic entries.
+
+    Args:
+        backup_dir: Per-run backup directory.
+    """
     target = Path("/etc/update-motd.d/95-mybootstrap")
     backup_file(target, backup_dir)
-    atomic_write(target, (ASSETS / "motd" / "95-mybootstrap").read_text(), mode=0o755)
-    default_news = Path("/etc/default/motd-news")
-    if default_news.exists():
-        backup_file(default_news, backup_dir)
-        text = default_news.read_text()
-        text = re.sub(r"(?m)^ENABLED=.*$", "ENABLED=0", text)
-        if "ENABLED=" not in text:
+    atomic_write(
+        target,
+        (ASSETS / "motd" / "95-mybootstrap").read_text(encoding="utf-8"),
+        mode=0o755,
+    )
+
+    motd_news = Path("/etc/default/motd-news")
+    if motd_news.exists():
+        backup_file(motd_news, backup_dir)
+        text = motd_news.read_text(encoding="utf-8")
+        if re.search(r"(?m)^ENABLED=", text):
+            text = re.sub(r"(?m)^ENABLED=.*$", "ENABLED=0", text)
+        else:
             text += "\nENABLED=0\n"
-        atomic_write(default_news, text, mode=0o644)
-    for name in ("10-help-text", "50-motd-news", "91-release-upgrade", "91-contract-ua-esm-status", "92-unattended-upgrades"):
-        p = Path("/etc/update-motd.d") / name
-        if p.exists():
-            backup_file(p, backup_dir)
-            os.chmod(str(p), stat.S_IMODE(p.stat().st_mode) & ~0o111)
+        atomic_write(motd_news, text, mode=0o644)
+    if service_exists("motd-news.timer"):
+        run(["systemctl", "disable", "--now", "motd-news.timer"], check=False)
+
+    for name in (
+        "02-logo",
+        "10-help-text",
+        "50-motd-news",
+        "91-release-upgrade",
+        "91-contract-ua-esm-status",
+        "92-unattended-upgrades",
+    ):
+        path = Path("/etc/update-motd.d") / name
+        if path.exists() and not path.is_symlink():
+            backup_file(path, backup_dir)
+            os.chmod(str(path), stat.S_IMODE(path.stat().st_mode) & ~0o111)
 
 
-def install_sysapps():
+def _version_tuple(tag: str) -> Tuple[int, ...]:
+    """Convert a ``sys-apps-vX.Y.Z`` tag to an integer tuple for sorting.
+
+    Args:
+        tag: Release tag name.
+
+    Returns:
+        Tuple of numeric version components.
+
+    Raises:
+        ValueError: If the tag does not match the release naming contract.
+    """
+    match = re.match(r"^sys-apps-v(\d+(?:\.\d+)*)$", tag)
+    if not match:
+        raise ValueError("Invalid SysApps release tag: {}".format(tag))
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _latest_sysapps_tag() -> str:
+    """Resolve the newest immutable SysApps release tag from the remote.
+
+    Returns:
+        Highest semantic ``sys-apps-v*`` tag.
+
+    Raises:
+        RuntimeError: If no valid release tag can be discovered.
+    """
+    process = run(["git", "ls-remote", "--tags", "--refs", SYSAPPS_REPO, "sys-apps-v*"])
+    tags = []  # type: List[str]
+    for raw in process.stdout.splitlines():
+        fields = raw.split()
+        if len(fields) != 2 or not fields[1].startswith("refs/tags/"):
+            continue
+        tag = fields[1][len("refs/tags/") :]
+        try:
+            _version_tuple(tag)
+        except ValueError:
+            continue
+        tags.append(tag)
+    if not tags:
+        raise RuntimeError("No valid SysApps release tags found")
+    return sorted(tags, key=_version_tuple)[-1]
+
+
+def install_sysapps() -> None:
+    """Install the latest stable tagged SysApps release into ``/opt/sys_apps``.
+
+    Existing valid installations are preserved.  A conflicting ``/opt/sys_apps``
+    path is treated as an error instead of being deleted or overwritten.
+
+    Raises:
+        RuntimeError: If an existing path is not a valid checkout, release
+        metadata is inconsistent, or setup fails.
+    """
     if SYSAPPS_DIR.exists():
         if not (SYSAPPS_DIR / ".git").exists() or not (SYSAPPS_DIR / "setup.sh").exists():
-            raise RuntimeError("{} exists but is not a valid SysApps checkout; review it manually".format(SYSAPPS_DIR))
-        print("Existing SysApps checkout preserved: {}".format(SYSAPPS_DIRJJBˆYˆ›Ý]
-‹Ý\Ü‹ÛØØ[Øš[‹ÜÞ\×Ø\ÈŠKš\×ÜÞ[[[šÊ
-N‚ˆš[
-”Þ\Ð\È][˜Ú\ˆZ\ÜÚ[™ÎÈ[›š[™È^\Ý[™ÈÙ]\K[›Ë\[ˆÈ™\Z\ˆ]ˆŠBˆ[ŠÈ˜˜\Ú‹ÝŠÖTÐT×ÑTˆÈœÙ]\œÚŠK‹K[›Ë\[ˆ—K[Y[Ý]NL
-Bˆ™]\›‚ˆ[ŠÈ™Ú]‹˜ÛÛ™H‹‹K[›Ë\™XÝ\œÙK\ÝX›[Ù[\È‹ÖTÐT×Ô‘TËÝŠÖTÐT×ÑTŠWJBˆYÜÈH[ŠÈ™Ú]‹‹PÈ‹ÝŠÖTÐT×ÑTŠKYÈ‹‹K[\Ý‹œÞ\ËX\Ë]Šˆ‹‹K\ÛÜK]Žœ™Y›˜[YH—JKœÝÝ]œÜ][™\Ê
-BˆYˆ›ÝYÜÎ‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ“›ÈÞ\Ð\È™[X\ÙHYÈ›Ý[™ŠBˆYÈHYÜÖÌKœÝš\
+            raise RuntimeError("/opt/sys_apps exists but is not a valid SysApps checkout")
+        print("Existing SysApps checkout preserved: {}".format(SYSAPPS_DIR))
+        return
 
-Bˆ[ŠÈ™Ú]‹‹PÈ‹ÝŠÖTÐT×ÑTŠK˜ÚXÚÛÝ]‹‹KY]XÚ‹Y×JBˆ™[X\ÙWÙš[HHÖTÐT×ÑTˆÈœ™[X\ÙKšœÛÛˆ‚ˆYˆ›Ý™[X\ÙWÙš[K™^\ÝÊ
-N‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ”Þ\Ð\È™[X\ÙHYÈ\È›È™[X\ÙKšœÛÛˆŠBˆ™[X\ÙWÝ™\œÚ[ÛˆHœÛÛ‹›ØYÊ™[X\ÙWÙš[Kœ™XYÝ^
+    tag = _latest_sysapps_tag()
+    run(
+        [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            tag,
+            "--no-recurse-submodules",
+            SYSAPPS_REPO,
+            str(SYSAPPS_DIR),
+        ],
+        timeout=300,
+    )
+    release_file = SYSAPPS_DIR / "release.json"
+    if not release_file.exists():
+        raise RuntimeError("SysApps release tag has no release.json")
+    release = json.loads(release_file.read_text(encoding="utf-8"))
+    expected_tag = "sys-apps-v{}".format(release.get("version"))
+    if expected_tag != tag:
+        raise RuntimeError("SysApps tag/release.json mismatch: {} vs {}".format(tag, expected_tag))
+    run(["bash", str(SYSAPPS_DIR / "setup.sh"), "--no-run"], timeout=1200)
+    launcher = Path("/usr/local/bin/sys_apps")
+    if not launcher.is_symlink():
+        raise RuntimeError("SysApps setup did not create /usr/local/bin/sys_apps symlink")
+    print("SysApps stable release installed: {}".format(tag))
 
-JK™Ù]
-™\œÚ[ÛˆŠBˆYˆYÈOHœÞ\ËX\Ë]žßH‹™›Ü›X]
-™[X\ÙWÝ™\œÚ[ÛŠN‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ”Þ\Ð\ÈYËÜ™[X\ÙKšœÛÛˆZ\ÛX]ÚˆßHœÈßH‹™›Ü›X]
-YË™[X\ÙWÝ™\œÚ[ÛŠJBˆš[
-’[œÝ[[™ÈÞ\Ð\ÈÝX›H™[X\ÙHßH‹™›Ü›X]
-YÊJBˆ[ŠÈ˜˜\Ú‹ÝŠÖTÐT×ÑTˆÈœÙ]\œÚŠK‹K[›Ë\[ˆ—K[Y[Ý]NL
-BˆYˆ›Ý]
-‹Ý\Ü‹ÛØØ[Øš[‹ÜÞ\×Ø\ÈŠKš\×ÜÞ[[[šÊ
-N‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ”Þ\Ð\ÈÙ]\Y›ÝÜ™X]HÝ\Ü‹ÛØØ[Øš[‹ÜÞ\×Ø\ÈÞ[[[šÈŠB‚‚™YˆÜÜÚÚ[˜ÛYWØXÝ]™J^
-N‚ˆ›Üˆ˜]È[ˆ^œÜ][™\Ê
-N‚ˆ[™HH˜]ËœÝš\
 
-BˆYˆ›Ý[™HÜˆ[™KœÝ\ÝÚ]
-ˆÈŠN‚ˆÛÛ[YBˆYˆ[™K›ÝÙ\Š
-KœÝ\ÝÚ]
-›X]ÚŠN‚ˆœ™XZÂˆYˆ[™K›ÝÙ\Š
-KœÝ\ÝÚ]
-š[˜ÛYHŠH[™œÜÚØÛÛ™šYË™ˆ[ˆ[™N‚ˆ™]\›ˆYBˆ™]\›ˆ˜[ÙB‚‚™YˆÛÛ™šYÝ\™WÜ›ÛÝÚÙ^J˜XÚÝ\Ù\ŠN‚ˆÜÚÙ\ˆH]
-‹Ü›ÛÝËœÜÚŠBˆÜÚÙ\‹›ZÙ\Š\™[ÏUYK^\ÝÛÚÏUYJBˆÜË˜Ú[Ù
-ÝŠÜÚÙ\ŠKÍÌ
-Bˆ\™Ù]HÜÚÙ\ˆÈ˜]]Üš^™YÚÙ^\È‚ˆ˜XÚÝ\Ùš[J\™Ù]˜XÚÝ\Ù\ŠBˆÙ^HH
-TÔÑUÈÈœÜÚˆÈœ›ÛÝØ]]Üš^™YÚÙ^KœXˆŠKœ™XYÝ^
+def _sshd_include_active(text: str) -> bool:
+    """Detect an active global Include that covers ``sshd_config.d``.
 
-KœÝš\
+    Args:
+        text: Main ``sshd_config`` content.
 
-Bˆ^\Ý[™ÈH\™Ù]œ™XYÝ^
+    Returns:
+        ``True`` when the managed drop-in directory is included before Match.
+    """
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("match "):
+            break
+        if line.lower().startswith("include ") and "sshd_config.d" in line:
+            return True
+    return False
 
-KœÜ][™\Ê
-HYˆ\™Ù]™^\ÝÊ
-H[ÙH×BˆÙ^WØ›ÙHHˆ‹š›Ú[ŠÙ^KœÜ]
 
-VÎŒ—JBˆYˆ›Ý[žJˆ‹š›Ú[Š[™KœÜ]
+def _rewrite_global_sshd_directives(text: str, port: int) -> str:
+    """Replace global SSH access directives while preserving Match blocks.
 
-VÎŒ—JHOHÙ^WØ›ÙH›Üˆ[™H[ˆ^\Ý[™ÈYˆ[™KœÝš\
+    Args:
+        text: Existing main sshd configuration.
+        port: Desired non-privileged SSH port.
 
-H[™›Ý[™K›Ýš\
+    Returns:
+        Updated main configuration text with one managed global block.
+    """
+    managed_begin = "# BEGIN mybootstrap SSH"
+    managed_end = "# END mybootstrap SSH"
+    lines = text.splitlines()
+    output_lines = []  # type: List[str]
+    in_existing_block = False
+    in_global_scope = True
+    inserted = False
 
-KœÝ\ÝÚ]
-ˆÈŠJN‚ˆ^\Ý[™Ë˜\[™
-Ù^JBˆ]ÛZX×ÝÜš]J\™Ù]—ˆ‹š›Ú[Š^\Ý[™ÊKœœÝš\
+    def managed_block() -> List[str]:
+        """Build the managed SSH configuration block for the selected port."""
+        return [
+            managed_begin,
+            "Port {}".format(port),
+            "PermitRootLogin prohibit-password",
+            "PubkeyAuthentication yes",
+            managed_end,
+        ]
 
-H
-È—ˆ‹[ÙOLÍŒ
-Bˆ[ÙN‚ˆÜË˜Ú[Ù
-ÝŠ\™Ù]
-KÍŒ
-B‚‚™YˆØÛÛ[Y[ÙÛØ˜[ÜÜÊ]˜XÚÝ\Ù\ŠN‚ˆ]H]
-]
-BˆYˆ›Ý]™^\ÝÊ
-HÜˆ]›˜[YHOHŒ[^X›ÛÝÝ˜\˜ÛÛ™ˆŽ‚ˆ™]\›‚ˆ^H]œ™XYÝ^
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped == managed_begin:
+            in_existing_block = True
+            continue
+        if in_existing_block:
+            if stripped == managed_end:
+                in_existing_block = False
+            continue
+        if in_global_scope and stripped and not stripped.startswith("#") and stripped.lower().startswith("match "):
+            if not inserted:
+                output_lines.extend([""] + managed_block() + [""])
+                inserted = True
+            in_global_scope = False
+        if in_global_scope and re.match(
+            r"^\s*(Port|PermitRootLogin|PubkeyAuthentication)\b",
+            raw,
+            re.IGNORECASE,
+        ):
+            output_lines.append("# mybootstrap disabled previous: " + raw)
+        else:
+            output_lines.append(raw)
+    if not inserted:
+        output_lines.extend([""] + managed_block())
+    return "\n".join(output_lines).rstrip() + "\n"
 
-Bˆ[™\ÈH×BˆÚ[™ÙYH˜[ÙBˆÛØ˜[ÜØÛÜHHYBˆ›Üˆ˜]È[ˆ^œÜ][™\Ê
-N‚ˆÝš\YH˜]ËœÝš\
 
-BˆYˆÛØ˜[ÜØÛÜH[™Ýš\Y[™›ÝÝš\YœÝ\ÝÚ]
-ˆÈŠH[™Ýš\Y›ÝÙ\Š
-KœÝ\ÝÚ]
-›X]ÚŠN‚ˆÛØ˜[ÜØÛÜHH˜[ÙBˆYˆÛØ˜[ÜØÛÜH[™™K›X]Ú
-ˆ——Ê”ÜÊ×
-È‹˜]Ë™K’JN‚ˆ[™\Ë˜\[™
-ˆÈ^X›ÛÝÝ˜\\ØX›Y™]š[Ý\Îˆˆ
-È˜]ÊBˆÚ[™ÙYHYBˆ[ÙN‚ˆ[™\Ë˜\[™
-˜]ÊBˆYˆÚ[™ÙY‚ˆ˜XÚÝ\Ùš[J]˜XÚÝ\Ù\ŠBˆ]ÛZX×ÝÜš]J]—ˆ‹š›Ú[Š[™\ÊKœœÝš\
+def install_root_authorized_key(backup_dir: Path) -> None:
+    """Add the project administrator public key to root without deleting others.
 
-H
-È—ˆ‹[ÙO\Ý]”×ÒSSÑJ]œÝ]
+    Args:
+        backup_dir: Per-run backup directory.
+    """
+    ssh_dir = Path("/root/.ssh")
+    if ssh_dir.is_symlink():
+        raise RuntimeError("Refusing symlink /root/.ssh")
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(ssh_dir), 0o700)
 
-KœÝÛ[ÙJJB‚‚™YˆÛÛ™šYÝ\™WÜÜÚÜÜ
-Ü˜XÚÝ\Ù\ŠN‚ˆXZ[ˆH]
-‹Ù]ËÜÜÚÜÜÚØÛÛ™šYÈŠBˆYˆ›ÝXZ[‹™^\ÝÊ
-N‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ“Z\ÜÚ[™ÈÙ]ËÜÜÚÜÜÚØÛÛ™šYÈŠBˆÝ\œ™[HÜÚÙY™™XÝ]™WÜÜÊ
-Bˆ^HXZ[‹œ™XYÝ^
+    target = ssh_dir / "authorized_keys"
+    backup_file(target, backup_dir)
+    key = (ASSETS / "ssh" / "root_authorized_key.pub").read_text(encoding="utf-8").strip()
+    if not key.startswith(("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-")):
+        raise RuntimeError("Bundled root public key has an unsupported format")
+    key_identity = " ".join(key.split()[:2])
+    lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
+    existing_identities = set()  # type: Set[str]
+    for line in lines:
+        fields = line.strip().split()
+        if len(fields) >= 2 and not line.lstrip().startswith("#"):
+            existing_identities.add(" ".join(fields[:2]))
+    if key_identity not in existing_identities:
+        lines.append(key)
+        atomic_write(target, "\n".join(lines).rstrip() + "\n", mode=0o600)
+    else:
+        os.chmod(str(target), 0o600)
 
-Bˆ[˜ÛYHHÜÜÚÚ[˜ÛYWØXÝ]™J^
-BˆYˆÙ]
-Ý\œ™[
-HOHÙ]
-ÜÜJN‚ˆØÛÛ[Y[ÙÛØ˜[ÜÜÊXZ[‹˜XÚÝ\Ù\ŠBˆYˆ[˜ÛYN‚ˆ›ÜˆÝ\ˆ[ˆÛÜY
-]
-‹Ù]ËÜÜÚÜÜÚØÛÛ™šYË™ŠK™ÛØŠŠ‹˜ÛÛ™ˆŠJN‚ˆØÛÛ[Y[ÙÛØ˜[ÜÜÊÝ\‹˜XÚÝ\Ù\ŠBˆYˆ[˜ÛYN‚ˆ›ÜH]
-‹Ù]ËÜÜÚÜÜÚØÛÛ™šYË™Ì[^X›ÛÝÝ˜\˜ÛÛ™ˆŠBˆ˜XÚÝ\Ùš[J›Ü˜XÚÝ\Ù\ŠBˆ]ÛZX×ÝÜš]J›ÜˆÈX[˜YÙYžH^X›ÛÝÝ˜\”ÜßW”\›Z]›ÛÝÙÚ[ˆ›ÚXš]\\ÜÝÛÜ™”XšÙ^P]][XØ][ÛˆY\×ˆ‹™›Ü›X]
-Ü
-K[ÙOLÍ
-Bˆ[ÙN‚ˆ˜XÚÝ\Ùš[JXZ[‹˜XÚÝ\Ù\ŠBˆ^HXZ[‹œ™XYÝ^
 
-Bˆ[™\ÈH×Bˆ[œÙ\YH˜[ÙBˆ[—ÙÛØ˜[HYBˆ›Üˆ˜]È[ˆ^œÜ][™\Ê
-N‚ˆÝš\YH˜]ËœÝš\
+def _comment_global_sshd_directives(
+    path: Path,
+    backup_dir: Path,
+    names: Set[str],
+) -> None:
+    """Comment selected active global sshd directives before the first Match.
 
-BˆYˆ[—ÙÛØ˜[[™Ýš\Y[™›ÝÝš\YœÝ\ÝÚ]
-ˆÈŠH[™Ýš\Y›ÝÙ\Š
-KœÝ\ÝÚ]
-›X]ÚŠN‚ˆYˆ›Ý[œÙ\Y‚ˆ[™\Ë™^[™
-Èˆ‹ˆÈ‘QÒSˆ^X›ÛÝÝ˜\ÔÒ‹”ÜßH‹™›Ü›X]
-Ü
-K”\›Z]›ÛÝÙÚ[ˆ›ÚXš]\\ÜÝÛÜ™‹”XšÙ^P]][XØ][ÛˆY\È‹ˆÈS‘^X›ÛÝÝ˜\ÔÒ‹ˆ—JBˆ[œÙ\YHYBˆ[—ÙÛØ˜[H˜[ÙBˆYˆ[—ÙÛØ˜[[™™K›X]Ú
-ˆ——ÊŠÜ\›Z]›ÛÝÙÚ[ŸXšÙ^P]][XØ][ÛŠWˆ‹˜]Ë™K’JN‚ˆ[™\Ë˜\[™
-ˆÈ^X›ÛÝÝ˜\\ØX›Y™]š[Ý\Îˆˆ
-È˜]ÊBˆ[ÙN‚ˆ[™\Ë˜\[™
-˜]ÊBˆYˆ›Ý[œÙ\Y‚ˆ[™\Ë™^[™
-Èˆ‹ˆÈ‘QÒSˆ^X›ÛÝÝ˜\ÔÒ‹”ÜßH‹™›Ü›X]
-Ü
-K”\›Z]›ÛÝÙÚ[ˆ›ÚXš]\\ÜÝÛÜ™‹”XšÙ^P]][XØ][ÛˆY\È‹ˆÈS‘^X›ÛÝÝ˜\ÔÒ—JBˆ]ÛZX×ÝÜš]JXZ[‹—ˆ‹š›Ú[Š[™\ÊKœœÝš\
+    Args:
+        path: sshd configuration file to inspect.
+        backup_dir: Per-run backup directory.
+        names: Lowercase directive names to neutralize.
+    """
+    if not path.exists() or path.is_symlink():
+        return
+    text = path.read_text(encoding="utf-8")
+    lines = []  # type: List[str]
+    changed = False
+    global_scope = True
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if global_scope and stripped and not stripped.startswith("#") and stripped.lower().startswith("match "):
+            global_scope = False
+        directive = stripped.split(None, 1)[0].lower() if stripped and not stripped.startswith("#") else ""
+        if global_scope and directive in names:
+            lines.append("# mybootstrap disabled previous: " + raw)
+            changed = True
+        else:
+            lines.append(raw)
+    if changed:
+        backup_file(path, backup_dir)
+        atomic_write(path, "\n".join(lines).rstrip() + "\n", mode=stat.S_IMODE(path.stat().st_mode))
 
-H
-È—ˆ‹[ÙOLÍ
-Bˆ[ŠÈœÜÚ‹‹]—JBˆY™™XÝ]™HHÜÚÙY™™XÝ]™WÜÜÊ
-BˆYˆY™™XÝ]™H[™Ù]
-Y™™XÝ]™JHOHÙ]
-ÜÜJN‚ˆ˜Z\ÙH[[YQ\œ›ÜŠœÜÚY™™XÝ]™HÜÈ\™H›Ý^Û\Ú]™NˆßH‹™›Ü›X]
-Y™™XÝ]™JJB‚‚™YˆÛÛ™šYÝ\™WÝYÊÜÝ]JN‚ˆYˆ›ÝÛÛ[X[™Ù^\ÝÊYÈŠN‚ˆ˜Z\ÙH[[YQ\œ›ÜŠYÈ›Ý[œÝ[YŠBˆ™Y›Ü™HH[ŠÈYÈ‹œÝ]\È‹™\˜›ÜÙH—KÚXÚÏQ˜[ÙJKœÝÝ]ˆXÝ]™HH”Ý]\ÎˆXÝ]™Hˆ[ˆ™Y›Ü™BˆYˆXÝ]™H[™‘Y˜][ˆ[ÝÈ
-[˜ÛÛZ[™ÊHˆ[ˆ™Y›Ü™N‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ‘^\Ý[™ÈXÝ]™HQ•È\ÈY˜][[˜ÛÛZ[™ÈSÕÎÈ™]šY]È]X[X[H™Y›Ü™H›ÛÝÝ˜\ŠBˆ›Üˆ˜]È[ˆ™Y›Ü™KœÜ][™\Ê
-N‚ˆYˆHˆ[ˆ˜]È[™SÕÈˆ[ˆ˜]È[™Ý]K™Ù]
-œØ[X˜WÜ›ÛÝÜÚ\™HŠN‚ˆYˆÝ]K™Ù]
-œØ[X˜WÝœ—Ú[\™˜XÙH‹ˆŠH›Ý[ˆ˜]È[™Ý]K™Ù]
-œØ[X˜WÝœ—Û™]ÛÜšÈ‹ˆŠH›Ý[ˆ˜]Î‚ˆ˜Z\ÙH[[YQ\œ›ÜŠ‘^\Ý[™Èœ›ØYÓP‹ÍHQ•ÈÉÕ±”‘•Ñ•Ñ•ìÉ•Ù¥•Ü¥Ðµ…¹Õ…±±ä‰•™½É”‰½½ÑÍÑÉ…Àˆ¤(€€€¥˜¹½Ð…Ñ¥Ù”è(€€€€€€€ÉÕ¸¡l‰Õ™Üˆ°€‰‘•™…Õ±Ðˆ°€‰‘•¹äˆ°€‰¥¹½µ¥¹œ‰t¤(€€€€€€€ÉÕ¸¡l‰Õ™Üˆ°€‰‘•™…Õ±Ðˆ°€‰…±±½Üˆ°€‰½ÕÑ½¥¹œ‰t¤(€€€ÉÕ¸¡l‰Õ™Üˆ°€‰…±±½Üˆ°€‰íô½ÑÀˆ¹™½Éµ…Ð¡Á½ÉÐ¤°€‰½µµ•¹Ðˆ°€‰µå‰½½ÑÍÑÉ…ÀMM ‰t¤(€€€¥˜ÍÑ…Ñ”¹•Ð ‰Í…µ‰…}É½½Ñ}Í¡…É”ˆ¤è(€€€€€€€¥™…”€ôÍÑ…Ñ•l‰Í…µ‰…}ÙÁ¹}¥¹Ñ•É™…”‰t(€€€€€€€¹•ÑÝ½É¬€ôÍÑ…Ñ•l‰Í…µ‰…}ÙÁ¹}¹•ÑÝ½É¬‰t(€€€€€€€ÉÕ¸¡l‰Õ™Üˆ°€‰…±±½Üˆ°€‰¥¸ˆ°€‰½¸ˆ°¥™…”°€‰™É½´ˆ°¹•ÑÝ½É¬°€‰Ñ¼ˆ°€‰…¹äˆ°€‰Á½ÉÐˆ°€ˆÐÐÔˆ°€‰ÁÉ½Ñ¼ˆ°€‰ÑÀˆ°€‰½µµ•¹Ðˆ°€‰µå‰½½ÑÍÑÉ…ÀM…µ‰„YA8‰t¤(€€€¥˜¹½Ð…Ñ¥Ù”è(€€€€€€€ÉÕ¸¡l‰Õ™Üˆ°€ˆ´µ™½É”ˆ°€‰•¹…‰±”‰t¤(€€€¹Õµ‰•É•€ôÉÕ¸¡l‰Õ™Üˆ°€‰ÍÑ…ÑÕÌˆ°€‰¹Õµ‰•É•‰t°¡•¬õ…±Í”¤¹ÍÑ‘½ÕÐ(€€€É•µ½Ù”€ômt(€€€™½ÈÉ…Ü¥¸¹Õµ‰•É•¹ÍÁ±¥Ñ±¥¹•Ì ¤è(€€€€€€€µ…Ñ €ôÉ”¹µ…Ñ ¡È‰yqqÌ©qql¡q±¬¥qqtˆ°É…Ü¹ÍÑÉ¥À ¤¤(€€€€€€€¥˜¹½Ðµ…Ñ è(€€€€€€€€€€€½¹Ñ¥¹Õ”(€€€€€€€¥˜É”¹Í•…É ¡Èˆ¡yñqÌ¤ ÈÈ½ÑÁðÈÈ¤¡qÍð¤ˆ°É…Ü¤½È€‰=Á•¹MM ˆ¥¸É…Üè(€€€€€€€€€€€É•µ½Ù”¹…ÁÁ•¹¡¥¹Ð¡µ…Ñ ¹É½ÕÀ Ä¤¤¤(€€€™½È¹Õµ‰•È¥¸Í½ÉÑ•¡Í•Ð¡É•µ½Ù”¤°É•Ù•ÉÍ”õQÉÕ”¤è(€€€€€€€ÉÕ¸¡l‰Õ™Üˆ°€ˆ´µ™½É”ˆ°€‰‘•±•Ñ”ˆ°ÍÑÈ¡¹Õµ‰•È¥t°¡•¬õ…±Í”¤(€€€ÍÑ…ÑÕÌ€ôÉÕ¸¡l‰Õ™Üˆ°€‰ÍÑ…ÑÕÌˆ°€‰Ù•É‰½Í”‰t¤¹ÍÑ‘½ÕÐ(€€€¥˜€‰íô½ÑÀˆ¹™½Éµ…Ð¡Á½ÉÐ¤¹½Ð¥¸ÍÑ…ÑÕÌ…¹ÍÑÈ¡Á½ÉÐ¤¹½Ð¥¸ÍÑ…ÑÕÌè(€€€€€€€É…¥Í”IÕ¹Ñ¥µ•ÉÉ½È ‰U\ˆÝ]\ÈÙ\È›ÝÚÝÈÔÒÜßH‹™›Ü›X]
-Ü
-JBˆš[
-Ý]\ÊB‚‚™Yˆš[˜[ÜÜÚØ[™Ùš\™]Ø[
-ÜÝ]K˜XÚÝ\Ù\ŠN‚ˆÛÛ™šYÝ\™WÜ›ÛÝÚÙ^J˜XÚÝ\Ù\ŠBˆÛÛ™šYÝ\™WÜÜÚÜÜ
-Ü˜XÚÝ\Ù\ŠBˆÛÛ™šYÝ\™WÝYÊÜÝ]JBˆÝ]VÈœÜÚÜÜ—HHÜˆÝ]VÈœ›ÛÝÚÙ^WÚ[œÝ[Y—HHYBˆÝ]VÈœ™X›ÛÝÜ™\]Z\™Y—HHYBˆš[
-”ÔÒÛÛ™šYÝ\˜][Ûˆ\ÈÝYÙY[™˜[Y]Yˆ]\È›Ý™Y[ˆ™\Ý\YÈ™X›ÛÝÚ[XÝ]˜]HHš[˜[\Ý[™\‹ÜÛØÚÙ]Ý]KˆŠBˆ™]\›ˆÝ]B‚‚™YˆÜ™X]WØ˜XÚÝ\Ù\Š
-N‚ˆÝ[\H[YKœÝ™[YJ‰VI[IYIR	SITÈŠBˆ]HPÒÕTÔ“ÓÕÈÝ[\ˆ]›ZÙ\Š\™[ÏUYK^\ÝÛÚÏUYJBˆÜË˜Ú[Ù
-ÝŠ]
-KÍÌ
-Bˆ™]\›ˆ]
+
+def configure_sshd_port(port: int, backup_dir: Path) -> None:
+    """Stage root key-only SSH and the selected port without restarting sshd.
+
+    Args:
+        port: Desired non-privileged SSH port.
+        backup_dir: Per-run backup directory.
+
+    Raises:
+        RuntimeError: If the port collides with another current listener or
+        sshd validation does not resolve exclusively to the requested port.
+    """
+    current_ports = ssh_effective_ports()
+    listeners = listen_ports()
+    if port in listeners and port not in current_ports:
+        raise RuntimeError("Selected SSH port {} is already in use".format(port))
+
+    main = Path("/etc/ssh/sshd_config")
+    if not main.exists():
+        raise RuntimeError("Missing /etc/ssh/sshd_config")
+    main_text = main.read_text(encoding="utf-8")
+    if _sshd_include_active(main_text):
+        managed = Path("/etc/ssh/sshd_config.d/00-00-mybootstrap.conf")
+        names = set(["port", "permitrootlogin", "pubkeyauthentication"])
+        _comment_global_sshd_directives(main, backup_dir, names)
+        dropin_dir = Path("/etc/ssh/sshd_config.d")
+        if dropin_dir.exists():
+            for other in sorted(dropin_dir.glob("*.conf")):
+                if other != managed:
+                    _comment_global_sshd_directives(other, backup_dir, names)
+        old_managed = Path("/etc/ssh/sshd_config.d/00-mybootstrap.conf")
+        if old_managed.exists() and old_managed != managed:
+            backup_file(old_managed, backup_dir)
+            old_managed.unlink()
+        backup_file(managed, backup_dir)
+        atomic_write(
+            managed,
+            "# Managed by mybootstrap\nPort {}\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\n".format(port),
+            mode=0o644,
+        )
+    else:
+        backup_file(main, backup_dir)
+        atomic_write(main, _rewrite_global_sshd_directives(main_text, port), mode=0o600)
+
+    run(["sshd", "-t"])
+    effective = ssh_effective_ports()
+    if set(effective) != set([port]):
+        raise RuntimeError("sshd effective ports are not exclusive: {}".format(effective))
+    effective_text = run(["sshd", "-T"]).stdout
+    if "permitrootlogin without-password" not in effective_text and "permitrootlogin prohibit-password" not in effective_text:
+        raise RuntimeError("sshd effective PermitRootLogin is not key-only")
+    if "pubkeyauthentication yes" not in effective_text:
+        raise RuntimeError("sshd effective PubkeyAuthentication is not enabled")
+
+    if service_exists("ssh.socket"):
+        socket_dropin = Path("/etc/systemd/system/ssh.socket.d/20-mybootstrap-port.conf")
+        backup_file(socket_dropin, backup_dir)
+        atomic_write(
+            socket_dropin,
+            "[Socket]\nListenStream=\nListenStream={}\n".format(port),
+            mode=0o644,
+        )
+        run(["systemctl", "daemon-reload"])
+    print("SSH port/key policy staged. ssh/ssh.socket was not restarted.")
+
+
+def _ensure_ufw_ipv6(backup_dir: Path) -> None:
+    """Ensure UFW manages IPv6 rules as well as IPv4.
+
+    Args:
+        backup_dir: Per-run backup directory.
+    """
+    defaults = Path("/etc/default/ufw")
+    if not defaults.exists():
+        return
+    text = defaults.read_text(encoding="utf-8")
+    if re.search(r"(?m)^IPV6=yes\s*$", text):
+        return
+    backup_file(defaults, backup_dir)
+    if re.search(r"(?m)^IPV6=", text):
+        text = re.sub(r"(?m)^IPV6=.*$", "IPV6=yes", text)
+    else:
+        text += "\nIPV6=yes\n"
+    atomic_write(defaults, text, mode=0o644)
+
+
+def configure_ufw(port: int, state: Dict[str, object], backup_dir: Path) -> None:
+    """Apply a conservative UFW policy for SSH and optional VPN-bound Samba.
+
+    Existing UFW configuration is never reset.  Broad port 22/OpenSSH rules are
+    removed only after the selected SSH port has been allowed.  Existing broad
+    SMB/445 rules cause an abort because a root-equivalent share must never be
+    exposed outside the verified VPN path.
+
+    Args:
+        port: Final SSH port.
+        state: Bootstrap state containing optional Samba VPN information.
+        backup_dir: Per-run backup directory.
+
+    Raises:
+        RuntimeError: If an unsafe active firewall policy is detected.
+    """
+    _ensure_ufw_ipv6(backup_dir)
+    before = run(["ufw", "status", "verbose"], check=False).stdout
+    active = before.startswith("Status: active")
+    if active and "Default: allow (incoming)" in before:
+        raise RuntimeError("Existing active UFW has default incoming ALLOW; review manually")
+
+    if state.get("samba_root_share"):
+        interface = str(state.get("samba_vpn_interface", ""))
+        network = str(state.get("samba_vpn_network", ""))
+        numbered = run(["ufw", "status", "numbered"], check=False).stdout
+        for raw in numbered.splitlines():
+            if "445" in raw and "ALLOW" in raw and interface not in raw and network not in raw:
+                raise RuntimeError("Existing broad SMB/445 UFW rule detected: {}".format(raw.strip()))
+
+    if not active:
+        run(["ufw", "default", "deny", "incoming"])
+        run(["ufw", "default", "allow", "outgoing"])
+
+    run(["ufw", "allow", "{}/tcp".format(port), "comment", "mybootstrap SSH"])
+
+    if state.get("samba_root_share"):
+        interface = str(state["samba_vpn_interface"])
+        network = str(state["samba_vpn_network"])
+        run(
+            [
+                "ufw",
+                "allow",
+                "in",
+                "on",
+                interface,
+                "from",
+                network,
+                "to",
+                "any",
+                "port",
+                "445",
+                "proto",
+                "tcp",
+                "comment",
+                "mybootstrap Samba VPN",
+            ]
+        )
+
+    for old_rule in ("22/tcp", "OpenSSH"):
+        run(["ufw", "--force", "delete", "allow", old_rule], check=False)
+    if not active:
+        run(["ufw", "--force", "enable"])
+    else:
+        run(["ufw", "reload"])
+    print(run(["ufw", "status", "verbose"]).stdout.rstrip())
+
+
+def finalize_access(
+    port: int,
+    state: Dict[str, object],
+    backup_dir: Path,
+) -> Dict[str, object]:
+    """Perform the final pre-reboot root-key, SSH-port, and UFW cut-over.
+
+    Args:
+        port: Final SSH port.
+        state: Mutable non-secret bootstrap state.
+        backup_dir: Per-run backup directory.
+
+    Returns:
+        Updated state marking the staged access policy and reboot requirement.
+    """
+    install_root_authorized_key(backup_dir)
+    configure_sshd_port(port, backup_dir)
+    configure_ufw(port, state, backup_dir)
+    state["ssh_port"] = port
+    state["root_key_installed"] = True
+    state["reboot_required"] = True
+    return state
