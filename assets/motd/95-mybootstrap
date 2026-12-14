@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+from __future__ import print_function
+
+import json
+import os
+import platform
+import socket
+import subprocess
+from pathlib import Path
+
+
+def cmd(argv):
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=1.5)
+        return p.stdout.strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def human_bytes(value):
+    value = float(value)
+    for unit in ("B", "K", "M", "G", "T"):
+        if value < 1024.0 or unit == "T":
+            return "{:.1f}{}".format(value, unit)
+        value /= 1024.0
+
+
+def meminfo():
+    data = {}
+    try:
+        for raw in Path("/proc/meminfo").read_text().splitlines():
+            key, value = raw.split(":", 1)
+            data[key] = int(value.strip().split()[0]) * 1024
+    except Exception:
+        pass
+    return data
+
+
+def uptime():
+    try:
+        seconds = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except Exception:
+        return "?"
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes = seconds // 60
+    return "{}d {}h {}m".format(days, hours, minutes)
+
+
+def os_name():
+    data = {}
+    try:
+        for raw in Path("/etc/os-release").read_text().splitlines():
+            if "=" in raw:
+                k, v = raw.split("=", 1)
+                data[k] = v.strip('"')
+    except Exception:
+        pass
+    return data.get("PRETTY_NAME", platform.system())
+
+
+def cpu_model():
+    try:
+        rows = Path("/proc/cpuinfo").read_text(errors="replace").splitlines()
+        for key in ("model name", "hardware"):
+            for raw in rows:
+                if raw.lower().startswith(key) and ":" in raw:
+                    return raw.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return platform.machine()
+
+
+def addresses():
+    text = cmd(["ip", "-j", "addr", "show"])
+    result = []
+    try:
+        rows = json.loads(text or "[]")
+        for row in rows:
+            if row.get("ifname") == "lo":
+                continue
+            vals = []
+            for addr in row.get("addr_info", []):
+                local = addr.get("local")
+                if local and not local.startswith("fe80:"):
+                    vals.append("{}/{}".format(local, addr.get("prefixlen")))
+            if vals:
+                result.append("{}: {}".format(row.get("ifname"), ", ".join(vals)))
+    except Exception:
+        pass
+    return result
+
+
+def main():
+    mem = meminfo()
+    total = mem.get("MemTotal", 0)
+    avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+    swap_total = mem.get("SwapTotal", 0)
+    swap_free = mem.get("SwapFree", 0)
+    st = os.statvfs("/")
+    disk_total = st.f_blocks * st.f_frsize
+    disk_free = st.f_bavail * st.f_frsize
+    try:
+        load = os.getloadavg()
+        load_text = "{:.2f} {:.2f} {:.2f}".format(*load)
+    except Exception:
+        load_text = "?"
+    fqdn = socket.getfqdn()
+    tz = cmd(["timedatectl", "show", "-p", "Timezone", "--value"])
+    sync = cmd(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+    ufw = cmd(["ufw", "status"])
+    ufw_state = "active" if ufw.startswith("Status: active") else "inactive/unknown"
+    ssh_ports = []
+    sshd = cmd(["sshd", "-T"])
+    for raw in sshd.splitlines():
+        if raw.startswith("port "):
+            port = raw.split()[1]
+            if port.isdigit() and port not in ssh_ports:
+                ssh_ports.append(port)
+    sysapps = "not installed"
+    release = Path("/opt/sys_apps/release.json")
+    if release.exists():
+        try:
+            sysapps = json.loads(release.read_text()).get("version", "installed")
+        except Exception:
+            sysapps = "installed"
+    print("+----------------------------- SERVER INFO -----------------------------+")
+    print(" Host:     {}".format(fqdn))
+    print(" OS:       {} / kernel {}".format(os_name(), platform.release()))
+    print(" Uptime:   {}".format(uptime()))
+    print(" CPU:      {} ({} logical cores)".format(cpu_model(), os.cpu_count() or "?"))
+    print(" Load:     {} (1m/5m/15m)".format(load_text))
+    print(" Memory:   {} total / {} available".format(human_bytes(total), human_bytes(avail)))
+    print(" Swap:     {} total / {} free".format(human_bytes(swap_total), human_bytes(swap_free)))
+    print(" Root FS:  {} total / {} free".format(human_bytes(disk_total), human_bytes(disk_free)))
+    print(" Time:     {} / NTP synchronized={}".format(tz or "?", sync or "?"))
+    print(" Security: UFW {} / SSH listener {}".format(ufw_state, ",".join(ssh_ports) if ssh_ports else "not detected"))
+    print(" SysApps:  {}".format(sysapps))
+    print(" Interfaces:")
+    rows = addresses()
+    if rows:
+        for row in rows:
+            print("   " + row)
+    else:
+        print("   unavailable")
+    print("+------------------------------------------------------------------------+")
+
+
+if __name__ == "__main__":
+    main()

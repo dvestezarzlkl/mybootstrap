@@ -1,0 +1,75 @@
+: ----- Administration
+
+N. SysApps
+    sys_apps
+    read -p "Enter..."
+
+I. Server MOTD / system summary
+    /etc/update-motd.d/95-mybootstrap
+    read -p "Enter..."
+
+F. UFW status
+    ufw status verbose
+    read -p "Enter..."
+
+E. Failed systemd units
+    systemctl --failed --no-pager
+    read -p "Enter..."
+
+J. Critical journal messages (current boot)
+    journalctl -b -p warning --no-pager -n 100
+    read -p "Enter..."
+
+: ----- Network
+
+1. htop
+    htop
+
+2. bmon
+    bmon
+
+3. iftop
+    iftop -P -o 2s
+
+4. nethogs
+    nethogs
+
+5. iotop
+    iotop
+
+6. Listening sockets
+    ss -tulpen
+    read -p "Enter..."
+
+7. IP addresses and routes
+    ip -br addr
+    echo
+    ip route
+    echo
+    ip -6 route
+    read -p "Enter..."
+
+: ----- Storage
+
+D. Disks / mounts
+    lsblk -o NAME,TYPE,SIZE,FSTYPE,FSVER,UUID,PTUUID,MOUNTPOINTS
+    echo
+    df -hT
+    read -p "Enter..."
+
+S. Swap
+    free -h
+    echo
+    swapon --show
+    read -p "Enter..."
+
+: ----- Compression
+
+Z. Compress selected file with zstd
+    zstd -T0 -- "%f"
+    read -p "Enter..."
+
+X. Compress current directory to tar.zst
+    name="$(basename "%d")"
+    tar -C "$(dirname "%d")" -I 'zstd -T0' -cf "${name}.tar.zst" "$name"
+    read -p "Enter..."
