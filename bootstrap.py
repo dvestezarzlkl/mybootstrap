@@ -1,57 +1,128 @@
 #!/usr/bin/env python3
-from __future__ import print_function
+"""Interactive console/VNC entry point for one-time Ubuntu VPS provisioning."""
 
 import os
 import socket
 import sys
 import traceback
+from typing import Dict
 
-from mybootstrap.common import load_state, prompt_bool, prompt_secret, require_root, save_state, ssh_effective_ports, validate_fqdn, validate_port
 from mybootstrap.cifs import configure_backup
-from mybootstrap.openvpn import install_or_select_profile
+from mybootstrap.common import (
+    load_state,
+    prompt_bool,
+    prompt_secret,
+    require_root,
+    run,
+    save_state,
+    ssh_effective_ports,
+    ubuntu_major,
+    validate_fqdn,
+    validate_port,
+)
+from mybootstrap.openvpn import configure_openvpn
 from mybootstrap.samba import configure_samba
-from mybootstrap.system import apt_update_and_packages, configure_hostname, configure_locale_time, configure_root_shell, create_backup_dir, disable_automatic_updates, final_ssh_and_firewall, install_mc_assets, install_motd, install_sysapps, maybe_enable_contabo_ipv6
+from mybootstrap.system import (
+    apt_update_and_packages,
+    configure_hostname,
+    configure_locale_and_time,
+    configure_root_shell,
+    create_backup_dir,
+    disable_automatic_updates,
+    finalize_access,
+    install_mc_assets,
+    install_motd,
+    install_sysapps,
+    maybe_enable_contabo_ipv6,
+)
 
 
-def ask_fqdn():
+def _ask_fqdn() -> str:
+    """Ask until the operator supplies a valid three-label server FQDN.
+
+    Returns:
+        Validated lowercase FQDN.
+    """
     current = socket.getfqdn()
     default = current if current.count(".") >= 2 else ""
     while True:
-        prompt = "Server FQDN{}: ".format(" [{}]".format(default) if default else "")
-        raw = input(prompt).strip() or default
+        suffix = " [{}]".format(default) if default else ""
+        raw = input("Server FQDN{}: ".format(suffix)).strip() or default
         try:
             return validate_fqdn(raw)
-        except Exception as exc:
+        except (TypeError, ValueError) as exc:
             print("Invalid FQDN: {}".format(exc))
 
 
-def ask_port():
-    ports = ssh_effective_ports()
-    current = ports[0] if len(ports) == 1 and ports[0] > 1000 else None
-    default = current or 2222
+def _ask_ssh_port() -> int:
+    """Ask for the final SSH port, preferring an existing non-standard port.
+
+    Returns:
+        Validated TCP port greater than 1000.
+    """
+    current = ssh_effective_ports()
+    default = current[0] if len(current) == 1 and current[0] > 1000 else 2222
     while True:
         raw = input("SSH port [{}]: ".format(default)).strip() or str(default)
         try:
             return validate_port(raw)
-        except Exception as exc:
-            print("Invalid port: {}".format(exc))
+        except (TypeError, ValueError) as exc:
+            print("Invalid SSH port: {}".format(exc))
 
 
-def main():
+def _preflight_summary() -> None:
+    """Print the minimal current host state needed before accepting Apply."""
+    print("\nPreflight")
+    print("  Ubuntu major: {}".format(ubuntu_major()))
+    print("  Current FQDN: {}".format(socket.getfqdn()))
+    ports = ssh_effective_ports()
+    print("  Current sshd port(s): {}".format(", ".join(str(port) for port in ports) or "unknown"))
+    ufw = run(["ufw", "status"], check=False).stdout.strip() if os.path.exists("/usr/sbin/ufw") else "not installed"
+    print("  UFW: {}".format(ufw.splitlines()[0] if ufw else "unknown"))
+    apparmor = run(["aa-status", "--enabled"], check=False).returncode == 0 if os.path.exists("/usr/sbin/aa-status") else None
+    print("  AppArmor: {}".format("enabled" if apparmor else "not detected yet"))
+    print("  SysApps: {}".format("present" if os.path.isdir("/opt/sys_apps") else "not installed"))
+
+
+def _checkpoint(state: Dict[str, object], stage: str) -> None:
+    """Persist a non-secret stage checkpoint for inspection/retry.
+
+    Args:
+        state: Mutable bootstrap state mapping.
+        stage: Human-readable completed stage identifier.
+    """
+    state["last_completed_stage"] = stage
+    save_state(state)
+
+
+def main() -> int:
+    """Run the complete interactive bootstrap and leave reboot as explicit choice.
+
+    Returns:
+        Process exit code: zero for a prepared pre-reboot checkpoint, non-zero
+        for cancellation or failure.
+    """
     require_root()
-    print("mybootstrap - console/VNC provisioning")
-    print("No SSH restart is performed until the final reboot stage.\n")
-    fqdn = ask_fqdn()
-    ssh_port = ask_port()
+    print("mybootstrap - console/VNC Ubuntu provisioning")
+    print("SSH is not restarted until the final reboot. Keep the VNC console open.\n")
+    _preflight_summary()
+
+    # The three operator values agreed as the base bootstrap inputs.
+    fqdn = _ask_fqdn()
+    ssh_port = _ask_ssh_port()
     samba_password = prompt_secret("Samba password for dvestezar: ")
-    configure_openvpn = prompt_bool("Use/configure OpenVPN on this server?", default=True)
-    configure_cifs = prompt_bool("Use backup CIFS mounts on this server?", default=False)
-    print("\nPlan:")
+
+    use_openvpn = prompt_bool("Configure/import OpenVPN now?", default=True)
+    use_backup = False
+    if use_openvpn:
+        use_backup = prompt_bool("Configure backup CIFS mounts?", default=False)
+
+    print("\nPlan")
     print("  FQDN: {}".format(fqdn))
-    print("  SSH port after reboot: {}".format(ssh_port))
-    print("  Samba admin user: dvestezar (VPN only, root-equivalent share)")
-    print("  OpenVPN: {}".format("yes" if configure_openvpn else "no"))
-    print("  Backup CIFS: {}".format("yes" if configure_cifs else "no"))
+    print("  Final SSH port: {}".format(ssh_port))
+    print("  Samba: dvestezar -> [root], root-equivalent, VPN-only")
+    print("  OpenVPN: {}".format("yes" if use_openvpn else "no (Samba will remain unconfigured)"))
+    print("  Backup CIFS: {}".format("yes" if use_backup else "no"))
     print("  AppArmor: keep enabled")
     print("  Automatic APT upgrades: disable; manual apt remains available")
     if input("\nType APPLY to continue: ").strip() != "APPLY":
@@ -61,38 +132,49 @@ def main():
     backup_dir = create_backup_dir()
     state = load_state()
     state["fqdn"] = fqdn
-    state["bootstrap_backup"] = str(backup_dir)
+    state["backup_dir"] = str(backup_dir)
     save_state(state)
 
     apt_update_and_packages()
+    _checkpoint(state, "packages")
+
     disable_automatic_updates(backup_dir)
-    configure_locale_time()
+    configure_locale_and_time()
     configure_hostname(fqdn, backup_dir)
     configure_root_shell()
     state = maybe_enable_contabo_ipv6(state)
     install_mc_assets(backup_dir)
     install_motd(backup_dir)
-    install_sysapps()
-    if configure_openvpn:
-        state = install_or_select_profile(state)
-        save_state(state)
-    state = configure_samba(state, samba_password, backup_dir)
-    del samba_password
-    save_state(state)
-    if configure_cifs:
-        state = configure_backup(state, backup_dir)
-        save_state(state)
-    state = final_ssh_and_firewall(ssh_port, state, backup_dir)
-    save_state(state)
+    _checkpoint(state, "base-system")
 
-    print("\nBootstrap completed to pre-reboot checkpoint.")
-    print("Backup directory: {}".format(backup_dir))
-    print("Do not close the VNC console until post-reboot SSH/VPN/Samba checks pass.")
-    print("After reboot run: cd {} && python3 postcheck.py".format(os.path.dirname(os.path.abspath(__file__))))
-    if prompt_bool("Reboot now?", default=False):
-        os.execvp("systemctl", ["systemctl", "reboot"])
+    install_sysapps()
+    _checkpoint(state, "sysapps")
+
+    if use_openvpn:
+        state = configure_openvpn(state)
+        _checkpoint(state, "openvpn")
+        state = configure_samba(state, samba_password, backup_dir)
+        _checkpoint(state, "samba")
+        if use_backup:
+            state = configure_backup(state, backup_dir)
+            _checkpoint(state, "backup-cifs")
     else:
-        print("Reboot manually when ready: systemctl reboot")
+        print("WARNING: OpenVPN skipped, therefore VPN-bound Samba is intentionally not configured.")
+    del samba_password
+
+    state = finalize_access(ssh_port, state, backup_dir)
+    _checkpoint(state, "pre-reboot")
+
+    print("\nPre-reboot checkpoint complete.")
+    print("  Backups: {}".format(backup_dir))
+    print("  Final SSH port after reboot: {}".format(ssh_port))
+    print("  Root public key installed; root password SSH disabled in staged sshd config.")
+    print("  Keep VNC available until postcheck passes.")
+    print("  After reboot: cd {} && python3 postcheck.py".format(os.path.dirname(os.path.abspath(__file__))))
+
+    if prompt_bool("Reboot now?", default=True):
+        os.execvp("systemctl", ["systemctl", "reboot"])
+    print("Reboot manually when ready: systemctl reboot")
     return 0
 
 
@@ -100,11 +182,11 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print("\nCancelled by user.")
+        print("\nCancelled by operator.")
         sys.exit(130)
     except Exception as exc:
         print("\nERROR: {}".format(exc), file=sys.stderr)
-        print("The local/VNC console remains the recovery path. Review backups and state before retrying.", file=sys.stderr)
+        print("VNC/local console remains the recovery path. Review backups and state before retrying.", file=sys.stderr)
         if os.environ.get("MYBOOTSTRAP_DEBUG") == "1":
             traceback.print_exc()
         sys.exit(1)

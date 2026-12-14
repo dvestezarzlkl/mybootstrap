@@ -1,29 +1,45 @@
-# mybootstrap — scope and acceptance
+# mybootstrap design
 
-Memory identity: `mybootstrap.server-provisioning`. This is a standalone public GitHub project for provisioning fresh Ubuntu VPS installations from a local console/VNC, not a second ongoing system manager. SysApps takes over after bootstrap. No Webmin or ISPConfig.
+## Goal
 
-## Execution contract
+One repeatable console/VNC bootstrap for fresh Ubuntu servers, initially Contabo Storage VPS, without depending on Gitea or other internal services. SysApps takes over after the machine reaches the verified post-reboot checkpoint.
 
-- Standard-library Python, compatible with Ubuntu 18.04's Python 3.6 where feasible. Detect available systemd units and tools rather than relying solely on release numbers.
-- Read-only check/plan by default. Interactive explicit Apply from console with backups and validation. No automatic reboot, no resetting an existing firewall or overwriting unknown managed configuration.
-- Inputs: server FQDN (validated hostname/domain), SSH port (>1000, retain existing nonstandard port by default), Samba password (hidden and confirmed). Optional modules ask for their necessary settings only.
-- Public repository contains generic assets and examples only; actual hostnames, VPN subnets/endpoints, VPN credentials, password files and local configuration stay outside Git. A bundled public SSH key may only be explicitly selected for the intended owner profile. Never install it as a generic default.
-- All runtime verification must distinguish configuration prepared, service running, and remotely verified. Keep console login available throughout; report failures honestly.
+## Interactive inputs
 
-## Ordered stages
+Base inputs are intentionally short:
 
-1. Preflight: root, console, OS, live services, hostname, current SSH port/listener, firewall, installed packages, disk and networking. Refuse an inappropriate existing deployment rather than replacing it.
-2. apt update and basic tools (MC, diagnostics, UFW, git, locales, Samba as selected). Disable automatic OS updates/apt timers and unattended upgrades, not manual apt or ability to check security updates. Leave AppArmor enabled unless separately justified.
-3. Locale cs_CZ.UTF-8, timezone Europe/Prague, actual NTP synchronization (chrony/timesyncd/other existing provider); root login shell Bash. FQDN and local hostname resolution; report DNS A/AAAA match with real public addresses, no registrar writes. Contabo IPv6 enable helper only if present and explicitly selected, check post-boot state.
-4. MC panels from operator's reference; simplify MC menu to SysApps and local diagnostic tools; remove old hardcoded shell scripts and web/database service restarts. Modern MOTD using standard-library Python, without per-login external network lookups; hostname, distro/kernel, uptime, load (not falsely labeled CPU percentage), RAM, swap, disks, IPs, SSH/UFW/NTP and SysApps status. Optional logo.
-5. Install SysApps only if not already installed in /opt; use official upstream stable release and setup --no-run, verify tag and actual launcher. Do not patch its source or install development main. Preserve existing installs.
-6. Optional OpenVPN check/install, select existing or import new named onefile client profile from VNC (paste via Shift+Insert, plaintext or base64; explicit termination marker). Hide input; strict profile name and encoding validation; no logs of contents. Validate self-contained profile, reject unresolved external credentials or unexpected executable hooks rather than blindly executing arbitrary profile directives. Store root:root 0600. Detect actual service template (openvpn-client@NAME.service with /etc/openvpn/client/NAME.conf or legacy openvpn@NAME.service with /etc/openvpn/NAME.conf). Enable/start and check real VPN interface/address/route. Existing profile differences need explicit handling; no silent overwrite.
-7. Samba: standalone smbd, no NetBIOS service by default. Administrator user dvestezar is Samba-only (locked Unix password, nologin, no SSH); no root Samba passdb account. Explicit operator opt-in for writable [root] share, path=/, valid users=dvestezar, force user/group=root. This grants root-equivalent filesystem access; never enable outside the VPN. Generate generic config from locally verified VPN interface/address/subnet, bind interfaces only=yes, hosts allow restricted, deny other sources, SMB TCP 445 only; no WAN or IPv6 wildcard exposure. Disable guest access and Unix password synchronization, require SMB2+ and modern NTLM. UFW allow 445 only on the matching VPN interface and CIDR; avoid broad Samba application rules and report existing conflicts. Validate testparm; check live sockets and fail closed if VPN missing or interface binding cannot be verified. Ensure late VPN availability/reconnect is handled without transient WAN exposure.
-8. Optional CIFS backup client: inspect existing /etc/fstab by mountpoint, credential references, ownership/mode and actual mount source; preserve correct entries and credentials, report conflicts, do not automatically unmount in-use filesystems. Two targets /mnt/backups_all and /mnt/home, remote shares all and home; endpoint locally supplied and verified via VPN. Credentials root-only 0600, never argv/logs, no blank placeholder. Use noauto,nofail,_netdev,x-systemd.automount and supported mount timeout; explicitly order remote mounts after actual VPN unit (reverse at shutdown). Ubuntu 18.04 optional legacy guard starts at normal boot, stops before VPN; restricted to own mountpoints, bounded stop, no blanket lazy detach. Preserve and report existing legacy helper, do not overwrite. Test actual shutdown/reboot on target; do not assume ordering from version alone.
-9. Final stage only: root authorized_keys additive update (explicit trusted key), SSH selected port, validate sshd effective global configuration and socket activation, UFW policy staged correctly. Preserve local VNC access; no restart SSH during earlier steps. Do not allow TCP 22 publicly; check current and final rules and IPv6. No automatic reboot; show post-reboot verification steps. Subsequent SSH access policy and fleet management belong to SysApps.
+1. server FQDN/subdomain (`x.y.z` form),
+2. final SSH port (`>1000`),
+3. Samba password for `dvestezar` (hidden + confirmation).
 
-## Acceptance
+Optional sections then ask whether to import/configure OpenVPN and backup CIFS. Backup credentials are requested only when the optional CIFS client is actually configured.
 
-- Unit tests for FQDN/port/profile name, config parsers, base64 import, fstab conflict/deduplication, secret permissions, and deterministic templates; no host mutation in tests.
-- Test on a clean disposable Ubuntu VPS from VNC. Verify before/after reboot: DNS/time sync, root key login at configured port, absence of WAN SMB listener, root share only over VPN, no Samba root principal, VPN absent/reconnected, optional mounts and safe shutdown, UFW IPv4/IPv6, SysApps startup, MC and MOTD.
-- No production claim until real runtime tests have passed. A root-equivalent Samba share is deliberately privileged and optional, not a generic public bootstrap default.
+## Ordered apply
+
+1. Preflight current Ubuntu/SSH/UFW/AppArmor/SysApps state.
+2. `apt update`; install MC and diagnostic prerequisites.
+3. Disable automatic APT/unattended update timers/services while preserving manual APT.
+4. Generate `cs_CZ.UTF-8`, set `Europe/Prague`, configure/verify Chrony NTP.
+5. Set the validated FQDN and `/etc/hosts`; compare DNS A/AAAA with local global addresses.
+6. Ensure root login shell is Bash.
+7. On Contabo, offer `enable_ipv6` only when the helper exists and global IPv6 is absent; mark reboot required.
+8. Install cleaned MC root menu/panels and fast local-only MOTD. Old hardcoded `/root/scripty`, PHP/Apache/MySQL restart items and network MOTD news are removed.
+9. Install the latest valid immutable SysApps release into `/opt/sys_apps` using official `setup.sh --no-run` if SysApps is absent.
+10. Optional OpenVPN: import a user-generated self-contained onefile profile by plaintext/base64 paste, without terminal echo; store 0600 and start the correct detected systemd template.
+11. Samba administrator share: create/lock Unix `dvestezar` with nologin, set Samba password via stdin, ensure no Samba `root` principal, bind TCP/445 only to loopback + verified VPN, add systemd dependency on VPN, and prove `[root]` authentication locally with `smbclient`. AppArmor remains enabled.
+12. Optional backup CIFS: preserve compatible existing state, use root-only credentials, systemd automount + VPN dependency, optionally test both shares. Ubuntu 18 gets a bounded pre-VPN shutdown guard.
+13. Final pre-reboot only: add root public SSH key, set root key-only SSH and selected port, validate sshd/socket config, configure UFW without reset, remove broad public port-22 rules, and add Samba 445 only on VPN when present.
+14. Explicit reboot confirmation.
+15. `postcheck.py` verifies the final runtime state; VNC remains recovery until it passes.
+
+## Deliberate security decisions
+
+- `[root]` over Samba is intentionally privileged and therefore VPN-only with three layers: Samba bind, Samba source allowlist, and UFW interface/CIDR restriction.
+- The historical `ntlm auth = yes` from an old Samba config is **not** copied. It can weaken authentication (including legacy NTLM). Modern SMB2/3 + current Windows must be tested first; if a real compatibility issue remains, fix the narrow cause rather than globally enabling legacy auth.
+- AppArmor is not disabled. Current Ubuntu Samba packaging can generate share rules on service restart; bootstrap also verifies the root share through `smbclient` so confinement problems surface before reboot.
+- No secrets are stored in `/var/lib/mybootstrap/state.json`.
+- No independent iptables/nftables manager is introduced; UFW remains authoritative.
+
+## Version support
+
+The source uses Python 3.6-compatible language syntax and standard library only so Ubuntu 18.04 can execute the bootstrap. OS behavior is detected from capabilities/units where practical; version-specific behavior is kept only for the known Ubuntu 18 CIFS shutdown guard.

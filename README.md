@@ -1,40 +1,45 @@
 # mybootstrap
 
-Console-first bootstrap for fresh Ubuntu servers, including Contabo. It is designed to be run from a local/VNC console; SysApps owns ongoing management after provisioning.
-
-## Current scope
-
-- Ubuntu 18.04+ preflight and base package setup
-- MC root menu/panels and a fast local-only MOTD
-- locale `cs_CZ.UTF-8`, timezone `Europe/Prague`, chrony/NTP check
-- FQDN/hosts and DNS diagnostics
-- automatic APT timers/unattended upgrades disabled (manual APT remains available)
-- AppArmor intentionally left enabled
-- optional Contabo `enable_ipv6` helper when present
-- stable tagged SysApps install to `/opt/sys_apps`
-- optional OpenVPN 2.x onefile client import (plaintext or base64)
-- Samba `dvestezar` administrator account with optional root-equivalent share bound to verified VPN only
-- optional CIFS backup automounts, with Ubuntu 18 shutdown guard
-- root SSH public key + non-22 port + UFW applied only in the final pre-reboot phase
+Public console-first bootstrap for fresh Ubuntu VPS installations. It is intended for a local/VNC root console and hands ongoing server management to SysApps after provisioning.
 
 ## Run
 
-On a fresh VPS from VNC/console:
-
 ```bash
+apt-get update && apt-get install -y git
 git clone https://github.com/dvestezarzlkl/mybootstrap.git /root/mybootstrap
 cd /root/mybootstrap
 python3 bootstrap.py
 ```
 
-The script asks for at least:
+Keep the VNC console open through the first reboot. After reboot:
 
-- server FQDN
-- SSH port (>1000)
-- Samba password for `dvestezar`
+```bash
+cd /root/mybootstrap
+python3 postcheck.py
+```
 
-OpenVPN and backup CIFS are optional. OpenVPN onefile profiles are pasted interactively and are stored only under `/etc/openvpn`, mode 0600. Secrets are never committed by this project.
+The bootstrap asks first for the server FQDN, final SSH port, and Samba password for `dvestezar`. OpenVPN onefile import and backup CIFS are optional sections.
 
-The first production run should remain on VNC until post-reboot SSH/VPN/Samba checks pass.
+## What it configures
 
-See `DESIGN.md` for the acceptance and safety contract.
+- base APT packages and Midnight Commander root configuration,
+- Czech UTF-8 locale, Prague timezone, Chrony/NTP verification,
+- FQDN and DNS diagnostic,
+- automatic APT/unattended updates disabled (manual APT remains available),
+- AppArmor kept enabled,
+- optional Contabo `enable_ipv6` helper,
+- cleaned MC menu and fast local-only MOTD,
+- latest immutable stable SysApps release in `/opt/sys_apps`,
+- optional OpenVPN onefile client import (plaintext/base64 paste, hidden terminal echo),
+- VPN-only root-equivalent Samba `[root]` share using `dvestezar`,
+- optional VPN-dependent backup CIFS automounts and Ubuntu 18 shutdown guard,
+- final root SSH public key + non-22 port + UFW cut-over immediately before reboot,
+- post-reboot verification.
+
+See [DESIGN.md](DESIGN.md) for invariants and [AGENTS.md](AGENTS.md) for development rules.
+
+## Development quality gate
+
+Production Python is standard-library-only, Python 3.6 syntax compatible, fully function-typed, and documented inline. CI rejects missing function docstrings/annotations and `shell=True`.
+
+Current status: source/unit/static verification is automated. A specific server is not considered deployed until its real `postcheck.py` has passed.
