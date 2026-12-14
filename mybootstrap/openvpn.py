@@ -5,6 +5,7 @@ import binascii
 import os
 import re
 import time
+import sys
 from pathlib import Path
 
 from .common import atomic_write, apt_install, interface_addresses, prompt_bool, run, service_active, service_exists, validate_profile_name
@@ -54,16 +55,28 @@ def read_profile_from_console():
     mode = input("OpenVPN input format [plaintext/base64] (plaintext): ").strip().lower() or "plaintext"
     if mode not in ("plaintext", "base64"):
         raise ValueError("Unknown input format")
-    print("Paste the complete profile. Finish with END-OVPN on a separate line.")
+    print("Paste the complete profile. Input echo is disabled. Finish with END-OVPN on a separate line.")
     lines = []
-    while True:
-        try:
-            line = input()
-        except EOFError:
-            break
-        if line == "END-OVPN":
-            break
-        lines.append(line)
+    old_term = None
+    try:
+        if sys.stdin.isatty():
+            import termios
+            old_term = termios.tcgetattr(sys.stdin.fileno())
+            no_echo = termios.tcgetattr(sys.stdin.fileno())
+            no_echo[3] = no_echo[3] & ~termios.ECHO
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, no_echo)
+        while True:
+            line = sys.stdin.readline()
+            if line == "":
+                break
+            line = line.rstrip("\r\n")
+            if line == "END-OVPN":
+                break
+            lines.append(line)
+    finally:
+        if old_term is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+            print()
     raw = "\n".join(lines).strip() + "\n"
     if mode == "base64":
         compact = "".join(raw.split())
