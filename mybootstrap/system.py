@@ -72,7 +72,7 @@ def apt_update_and_packages() -> None:
         "iftop",
         "nethogs",
         "net-tools",
-        "dnsutils",
+        "bind9-dnsutils",
         "lsof",
         "tree",
         "ufw",
@@ -152,7 +152,7 @@ def configure_locale_and_time() -> None:
 
 
 def configure_hostname(fqdn: str, backup_dir: Path) -> None:
-    """Set the system FQDN and maintain the conventional 127.0.1.1 hosts entry.
+    """Set the system FQDN, update /etc/hosts, and compare public DNS.
 
     Args:
         fqdn: Already-validated server FQDN.

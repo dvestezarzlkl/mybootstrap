@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
-from mybootstrap.common import validate_fqdn, validate_port, validate_profile_name
-from mybootstrap.openvpn import validate_onefile
+from mybootstrap.common import resolve_addresses, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
+from mybootstrap.openvpn import _layout, validate_onefile
 from mybootstrap.samba import render_config
 from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple
 
@@ -39,6 +39,59 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_profile_name("../bad")
 
+
+class RuntimeProbeTests(unittest.TestCase):
+    """Verify capability discovery used by real Ubuntu bootstrap runs."""
+
+    def test_template_unit_probe_uses_list_unit_files(self) -> None:
+        """Discover an uninstantiated systemd template through unit-file state."""
+        completed = subprocess.CompletedProcess(
+            ["systemctl"],
+            0,
+            "openvpn-client@.service enabled\n",
+            "",
+        )
+        with mock.patch("mybootstrap.common.run", return_value=completed) as mocked_run:
+            self.assertTrue(unit_file_exists("openvpn-client@.service"))
+        argv = mocked_run.call_args[0][0]
+        self.assertIn("list-unit-files", argv)
+        self.assertIn("openvpn-client@.service", argv)
+
+    def test_openvpn_layout_prefers_modern_client_template(self) -> None:
+        """Select /etc/openvpn/client when the modern template is installed."""
+        with mock.patch(
+            "mybootstrap.openvpn.unit_file_exists",
+            side_effect=lambda unit: unit == "openvpn-client@.service",
+        ):
+            directory, template = _layout()
+        self.assertEqual(directory, Path("/etc/openvpn/client"))
+        self.assertEqual(template, "openvpn-client@{}.service")
+
+    def test_dns_resolution_bypasses_hosts_file(self) -> None:
+        """Use dig A/AAAA answers and ignore non-address/CNAME output."""
+        answers = [
+            subprocess.CompletedProcess(
+                ["dig"],
+                0,
+                "gitea.example.net.\n144.91.74.179\n",
+                "",
+            ),
+            subprocess.CompletedProcess(
+                ["dig"],
+                0,
+                "2a02:c207:2384:3087::1\n",
+                "",
+            ),
+        ]
+        with mock.patch("mybootstrap.common.command_exists", return_value=True):
+            with mock.patch("mybootstrap.common.run", side_effect=answers) as mocked_run:
+                resolved = resolve_addresses("gitea.zlkl.tech")
+        self.assertEqual(
+            resolved,
+            set(["144.91.74.179", "2a02:c207:2384:3087::1"]),
+        )
+        self.assertEqual(mocked_run.call_args_list[0][0][0][:3], ["dig", "+short", "A"])
+        self.assertEqual(mocked_run.call_args_list[1][0][0][:3], ["dig", "+short", "AAAA"])
 
 class OpenVpnTests(unittest.TestCase):
     """Verify one-file OpenVPN validation without starting a VPN."""
@@ -121,6 +174,13 @@ class CifsTests(unittest.TestCase):
         source = _legacy_shutdown_script()
         tree = ast.parse(source) if sys.version_info[:2] == (3, 6) else ast.parse(source, feature_version=(3, 6))
         functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+        imports = [
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        ]
+        self.assertIn("shutil", imports)
         self.assertTrue(functions)
         for function in functions:
             self.assertIsNotNone(ast.get_docstring(function))

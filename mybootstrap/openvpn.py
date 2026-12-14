@@ -21,7 +21,7 @@ from .common import (
     prompt_bool,
     run,
     service_active,
-    service_exists,
+    unit_file_exists,
     validate_profile_name,
 )
 
@@ -196,9 +196,9 @@ def _layout() -> Tuple[Path, str]:
     Raises:
         RuntimeError: If neither modern nor legacy OpenVPN template is loaded.
     """
-    if service_exists("openvpn-client@.service"):
+    if unit_file_exists("openvpn-client@.service"):
         return Path("/etc/openvpn/client"), "openvpn-client@{}.service"
-    if service_exists("openvpn@.service"):
+    if unit_file_exists("openvpn@.service"):
         return Path("/etc/openvpn"), "openvpn@{}.service"
     raise RuntimeError("No supported OpenVPN systemd client template found")
 
@@ -251,7 +251,8 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
         RuntimeError: If the service fails or an unambiguous VPN interface cannot
         be determined after start.
     """
-    apt_install(["openvpn"])
+    apt_install(["openvpn"], prevent_service_start=True)
+    run(["systemctl", "daemon-reload"])
     profile = validate_profile_name(input("OpenVPN profile name: ").strip())
     config_dir, unit_template = _layout()
     config_dir.mkdir(parents=True, exist_ok=True)

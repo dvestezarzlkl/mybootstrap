@@ -222,6 +222,7 @@ def _legacy_shutdown_script() -> str:
     """
     return '''#!/usr/bin/env python3
 """Unmount mybootstrap CIFS shares before the VPN/network disappears."""
+import shutil
 import subprocess
 
 

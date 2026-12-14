@@ -20,12 +20,12 @@ Optional sections then ask whether to import/configure OpenVPN and backup CIFS. 
 2. `apt update`; install MC and diagnostic prerequisites.
 3. Disable automatic APT/unattended update timers/services while preserving manual APT.
 4. Generate `cs_CZ.UTF-8`, set `Europe/Prague`, configure/verify Chrony NTP.
-5. Set the validated FQDN and `/etc/hosts`; compare DNS A/AAAA with local global addresses.
+5. Set the validated FQDN and `/etc/hosts`; query public DNS A/AAAA with `dig` (bypassing the local hosts-file mapping) and compare it with local global addresses.
 6. Ensure root login shell is Bash.
 7. On Contabo, offer `enable_ipv6` only when the helper exists and global IPv6 is absent; mark reboot required.
 8. Install cleaned MC root menu/panels and fast local-only MOTD. Old hardcoded `/root/scripty`, PHP/Apache/MySQL restart items and network MOTD news are removed.
 9. Install the latest valid immutable SysApps release into `/opt/sys_apps` using official `setup.sh --no-run` if SysApps is absent.
-10. Optional OpenVPN: import a user-generated self-contained onefile profile by plaintext/base64 paste, without terminal echo; store 0600 and start the correct detected systemd template.
+10. Optional OpenVPN: install without starting a vendor default daemon, discover installed client templates through `systemctl list-unit-files`, import a user-generated self-contained onefile profile by plaintext/base64 paste without terminal echo, store 0600, and start the selected instance.
 11. Samba administrator share: create/lock Unix `dvestezar` with nologin, set Samba password via stdin, ensure no Samba `root` principal, bind TCP/445 only to loopback + verified VPN, add systemd dependency on VPN, and prove `[root]` authentication locally with `smbclient`. AppArmor remains enabled.
 12. Optional backup CIFS: preserve compatible existing state, use root-only credentials, systemd automount + VPN dependency, optionally test both shares. Ubuntu 18 gets a bounded pre-VPN shutdown guard.
 13. Final pre-reboot only: add root public SSH key, set root key-only SSH and selected port, validate sshd/socket config, configure UFW without reset, remove broad public port-22 rules, and add Samba 445 only on VPN when present.

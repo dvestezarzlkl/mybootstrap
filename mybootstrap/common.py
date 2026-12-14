@@ -386,6 +386,31 @@ def service_exists(unit: str) -> bool:
     return process.returncode == 0 and process.stdout.strip() == "loaded"
 
 
+def unit_file_exists(unit: str) -> bool:
+    """Check whether an installed systemd unit file exists, including templates.
+
+    systemctl show cannot reliably probe uninstantiated template names such as
+    openvpn-client@.service.  list-unit-files is the systemd API intended for
+    installed unit-file discovery and includes templates.
+
+    Args:
+        unit: Exact unit-file name, including any @. template marker.
+
+    Returns:
+        True when systemctl list-unit-files reports the exact name.
+    """
+    process = run(
+        ["systemctl", "list-unit-files", "--no-legend", "--no-pager", unit],
+        check=False,
+    )
+    if process.returncode != 0:
+        return False
+    for raw in process.stdout.splitlines():
+        fields = raw.split()
+        if fields and fields[0] == unit:
+            return True
+    return False
+
 def service_active(unit: str) -> bool:
     """Check whether a systemd unit is currently active.
 
@@ -517,23 +542,34 @@ def global_addresses() -> Set[str]:
 
 
 def resolve_addresses(fqdn: str) -> Set[str]:
-    """Resolve A/AAAA addresses for an FQDN using the host resolver.
+    """Resolve public DNS A/AAAA records without consulting local /etc/hosts.
+
+    The bootstrap writes the server FQDN to 127.0.1.1 in /etc/hosts. NSS-based
+    helpers such as socket.getaddrinfo would therefore report that loopback
+    mapping instead of the real DNS records. dig deliberately queries DNS.
 
     Args:
         fqdn: Fully-qualified domain name.
 
     Returns:
-        Set of resolved IPv4/IPv6 strings; empty on resolution failure.
+        Set of valid IPv4/IPv6 answers returned by DNS. CNAME text and other
+        non-address output are ignored. Empty means no usable answer or no dig.
     """
     result = set()  # type: Set[str]
-    try:
-        records = socket.getaddrinfo(fqdn, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    except socket.gaierror:
+    if not command_exists("dig"):
         return result
-    for record in records:
-        result.add(record[4][0].split("%", 1)[0])
+    for record_type in ("A", "AAAA"):
+        process = run(["dig", "+short", record_type, fqdn], check=False)
+        if process.returncode != 0:
+            continue
+        for raw in process.stdout.splitlines():
+            value = raw.strip().rstrip(".")
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            result.add(str(address))
     return result
-
 
 def route_device(address: str) -> Optional[str]:
     """Determine the kernel-selected outgoing interface for one destination.
