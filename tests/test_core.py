@@ -1,16 +1,20 @@
 """Focused unit tests for deterministic, non-mutating mybootstrap helpers."""
 
 import ast
+import os
+import pty
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
 from mybootstrap.common import resolve_addresses, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
-from mybootstrap.openvpn import _layout, validate_onefile
+from mybootstrap.openvpn import _layout, _read_hidden_tty_paste, _service_failure_details, validate_onefile
 from mybootstrap.samba import render_config
 from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple
 
@@ -95,6 +99,26 @@ class RuntimeProbeTests(unittest.TestCase):
 
 class OpenVpnTests(unittest.TestCase):
     """Verify one-file OpenVPN validation without starting a VPN."""
+
+    def test_hidden_tty_paste_auto_finishes_without_final_newline(self) -> None:
+        """Capture a single hidden paste by idle timeout without a sentinel line."""
+        master_fd, slave_fd = pty.openpty()
+        slave_stream = os.fdopen(os.dup(slave_fd), "r", encoding="utf-8", newline="")
+        payload = b"client\nremote vpn.example.com 1194\n<ca>\nCA\n</ca>"
+        writer = threading.Thread(
+            target=lambda: (time.sleep(0.05), os.write(master_fd, payload))
+        )
+        try:
+            writer.start()
+            with mock.patch("mybootstrap.openvpn.sys.stdin", slave_stream):
+                captured = _read_hidden_tty_paste(idle_timeout=0.10)
+            writer.join(timeout=1.0)
+            self.assertFalse(writer.is_alive())
+            self.assertEqual(captured, payload.decode("utf-8") + "\n")
+        finally:
+            slave_stream.close()
+            os.close(slave_fd)
+            os.close(master_fd)
 
     def test_valid_inline_client_profile(self) -> None:
         """Accept a self-contained certificate client profile."""

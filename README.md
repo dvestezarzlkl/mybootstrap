@@ -30,7 +30,7 @@ The bootstrap asks first for the server FQDN, final SSH port, and Samba password
 - optional Contabo `enable_ipv6` helper,
 - cleaned MC menu and fast local-only MOTD,
 - latest immutable stable SysApps release in `/opt/sys_apps`,
-- optional OpenVPN onefile client import (plaintext/base64 paste, hidden terminal echo),
+- optional OpenVPN onefile client import (plaintext/base64 single-paste capture, hidden only during paste, visible byte/line progress and confirmation),
 - VPN-only root-equivalent Samba `[root]` share using `dvestezar`,
 - optional VPN-dependent backup CIFS automounts and Ubuntu 18 shutdown guard,
 - final root SSH public key + non-22 port + UFW cut-over immediately before reboot,
