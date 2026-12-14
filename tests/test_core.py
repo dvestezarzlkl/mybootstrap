@@ -2,6 +2,7 @@
 
 import ast
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -117,7 +118,8 @@ class CifsTests(unittest.TestCase):
 
     def test_legacy_shutdown_script_is_typed_python36(self) -> None:
         """Keep the generated Ubuntu 18 shutdown helper typed and Python 3.6-safe."""
-        tree = ast.parse(_legacy_shutdown_script(), feature_version=(3, 6))
+        source = _legacy_shutdown_script()
+        tree = ast.parse(source) if sys.version_info[:2] == (3, 6) else ast.parse(source, feature_version=(3, 6))
         functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
         self.assertTrue(functions)
         for function in functions:
