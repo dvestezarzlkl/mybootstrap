@@ -94,6 +94,8 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout HEAD -- .github/workflows/test.yml .github/workflows/apply-snapshot.yml
+          rm -rf .github/snapshot
           git add -A
           git diff --cached --check
           git diff --cached --quiet && exit 0
