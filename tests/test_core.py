@@ -1,6 +1,7 @@
 """Focused unit tests for deterministic, non-mutating mybootstrap helpers."""
 
 import ast
+import ipaddress
 import os
 import pty
 import subprocess
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
-from mybootstrap.common import resolve_addresses, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
+from mybootstrap.common import resolve_addresses, run, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
 from mybootstrap.openvpn import (
     _changed_vpn_interfaces,
     _determine_vpn_interface,
@@ -26,9 +27,10 @@ from mybootstrap.openvpn import (
     configure_openvpn,
     validate_onefile,
 )
-from mybootstrap.samba import render_config
+from mybootstrap.samba import SMB_ACCESS_CONF, SMB_CONF, render_config, render_config_files
 from mybootstrap.runtime_log import _safe_argv
-from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple
+from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple, root_authorized_key_status
+from mybootstrap.vpn_ready import has_vpn_address
 
 
 class RuntimeLoggingTests(unittest.TestCase):
@@ -49,6 +51,65 @@ class RuntimeLoggingTests(unittest.TestCase):
         self.assertIn("--password <redacted>", rendered)
         self.assertIn("--token=<redacted>", rendered)
         self.assertIn("--safe visible", rendered)
+
+class SubprocessTests(unittest.TestCase):
+    """Exercise real confidential stdin delivery and output redaction."""
+
+    def test_run_accepts_stdin(self) -> None:
+        """subprocess.run owns its stdin pipe when input is supplied."""
+        with mock.patch("mybootstrap.common.log_command_result") as logged:
+            result = run([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
+                         input_text="synthetic-input\n")
+        self.assertEqual(result.stdout, "synthetic-input\n")
+        self.assertEqual(logged.call_args[0][2:], ("", ""))
+
+    def test_confidential_input_error_omits_child_output(self) -> None:
+        """Prevent an echoing subprocess from leaking confidential input."""
+        with mock.patch("mybootstrap.common.log_command_result") as logged:
+            with self.assertRaises(RuntimeError) as error:
+                run([sys.executable, "-c", "import sys; sys.stderr.write(sys.stdin.read()); sys.exit(1)"],
+                    input_text="synthetic-secret")
+        self.assertNotIn("synthetic-secret", str(error.exception))
+        self.assertEqual(logged.call_args[0][2:], ("", ""))
+
+
+class RootKeyTests(unittest.TestCase):
+    """Verify the read-only root key preflight and final check."""
+
+    def test_missing_and_present_key(self) -> None:
+        """Distinguish a missing key from a matching key and ownership state."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            key_path = directory / "fixture.pub"
+            key_path.write_text("ssh-ed25519 ZmFrZQ== fixture\n", encoding="utf-8")
+            ssh_dir = directory / "ssh"
+            ssh_dir.mkdir(mode=0o700)
+            ok, detail = root_authorized_key_status(ssh_dir, key_path)
+            self.assertFalse(ok)
+            self.assertIn("missing", detail)
+            target = ssh_dir / "authorized_keys"
+            target.write_text("ssh-ed25519 ZmFrZQ== other-comment\n", encoding="utf-8")
+            target.chmod(0o600)
+            ok, detail = root_authorized_key_status(ssh_dir, key_path)
+            self.assertEqual(ok, os.geteuid() == 0 and os.getegid() == 0)
+            self.assertIn("present", detail)
+            target.chmod(0o644)
+            self.assertFalse(root_authorized_key_status(ssh_dir, key_path)[0])
+
+
+class VpnReadyTests(unittest.TestCase):
+    """Ensure Samba waits for an address rather than only an interface."""
+
+    def test_tunnel_must_have_address_in_expected_network(self) -> None:
+        """Accept only the expected interface and IPv4 network."""
+        network = ipaddress.IPv4Network("10.8.88.0/23")
+        payload = '[{"ifname":"tun0","addr_info":[{"family":"inet","local":"10.8.88.25"}]}]'
+        result = subprocess.CompletedProcess(["ip"], 0, payload, "")
+        with mock.patch("mybootstrap.vpn_ready.subprocess.run", return_value=result):
+            self.assertTrue(has_vpn_address("tun0", network))
+            self.assertFalse(has_vpn_address("tun1", network))
+            self.assertFalse(has_vpn_address("tun0", ipaddress.IPv4Network("10.9.0.0/24")))
+
 
 class ValidationTests(unittest.TestCase):
     """Verify operator input validation contracts."""
@@ -372,6 +433,21 @@ KEY
 
 class SambaTests(unittest.TestCase):
     """Verify VPN binding and root-share identity invariants."""
+
+    def test_split_samba_layout_and_ubuntu18_fallback(self) -> None:
+        """Keep VPN globals in smb.conf and include a separate root share on 20+."""
+        for major in (20, 22, 24, 26):
+            files = render_config_files("gitea.example.net", "tun0", "10.8.88.0/23", major)
+            self.assertEqual(list(files), [SMB_ACCESS_CONF, SMB_CONF])
+            self.assertIn("include = " + str(SMB_ACCESS_CONF), files[SMB_CONF])
+            self.assertIn("bind interfaces only = yes", files[SMB_CONF])
+            self.assertNotIn("[root]", files[SMB_CONF])
+            self.assertIn("[root]", files[SMB_ACCESS_CONF])
+            self.assertIn("valid users = dvestezar", files[SMB_ACCESS_CONF])
+            self.assertIn("force user = root", files[SMB_ACCESS_CONF])
+        files = render_config_files("gitea.example.net", "tun0", "10.8.88.0/23", 18)
+        self.assertEqual(list(files), [SMB_CONF])
+        self.assertIn("[root]", files[SMB_CONF])
 
     def test_rendered_config_is_vpn_bound(self) -> None:
         """Bind only to loopback/VPN and map dvestezar to Unix root."""

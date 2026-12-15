@@ -39,7 +39,8 @@ def run(
     Args:
         argv: Exact command and argument vector.  Shell parsing is never used.
         check: Raise ``RuntimeError`` when the command exits non-zero.
-        input_text: Optional text supplied to the child process on stdin.
+        input_text: Optional confidential text supplied to the child on stdin;
+            child output is excluded from logs and error messages in this case.
         timeout: Optional command timeout in seconds.
 
     Returns:
@@ -54,7 +55,6 @@ def run(
     environment["LANG"] = "C"
     process = subprocess.run(
         list(argv),
-        stdin=subprocess.PIPE if input_text is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
@@ -62,13 +62,18 @@ def run(
         timeout=timeout,
         env=environment,
     )
-    log_command_result(argv, process.returncode, process.stdout, process.stderr)
+    # A child receiving confidential stdin might echo it in either output stream.
+    log_command_result(
+        argv, process.returncode,
+        process.stdout if input_text is None else "",
+        process.stderr if input_text is None else "",
+    )
     if check and process.returncode != 0:
         raise RuntimeError(
             "Command failed ({}): {}\n{}".format(
                 process.returncode,
                 " ".join(argv),
-                process.stderr.strip(),
+                process.stderr.strip() if input_text is None else "Child output withheld for confidential stdin",
             )
         )
     return process

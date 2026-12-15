@@ -23,11 +23,15 @@ from .common import (
     prompt_bool,
     run,
     service_exists,
+    ubuntu_major,
 )
+from .runtime_log import progress
 
 
 SMB_CONF = Path("/etc/samba/smb.conf")
 SAMBA_USER = "dvestezar"
+SMB_ACCESS_CONF = SMB_CONF.parent / "smb.conf.d" / "000_init_dvestezar_access.conf"
+VPN_READY_HELPER = Path("/usr/local/lib/mybootstrap/vpn_ready.py")
 
 
 def _ensure_unix_user(username: str) -> None:
@@ -137,6 +141,36 @@ def render_config(fqdn: str, vpn_interface: str, vpn_network: str) -> str:
     )
 
 
+def render_config_files(
+    fqdn: str,
+    vpn_interface: str,
+    vpn_network: str,
+    major: int,
+) -> Dict[Path, str]:
+    """Render the owned Samba files using an explicit include on Ubuntu 20+.
+
+    Args:
+        fqdn: Server FQDN.
+        vpn_interface: Verified VPN interface.
+        vpn_network: Verified IPv4 network in CIDR notation.
+        major: Ubuntu major version; Ubuntu 18 retains the monolithic layout.
+
+    Returns:
+        Mapping of configuration paths to complete file contents. Write the
+        included root-share file before the main file that references it.
+    """
+    full = render_config(fqdn, vpn_interface, vpn_network)
+    if major < 20:
+        return {SMB_CONF: full}
+    global_text, marker, share_text = full.partition("\n[root]\n")
+    if not marker:
+        raise RuntimeError("Missing root share in rendered Samba configuration")
+    return {
+        SMB_ACCESS_CONF: "# Managed by mybootstrap: VPN-only administrator share.\n[root]\n" + share_text,
+        SMB_CONF: global_text.rstrip() + "\n\n   include = {}\n".format(SMB_ACCESS_CONF),
+    }
+
+
 def _select_vpn_network(interface: str) -> ipaddress.IPv4Network:
     """Select the single IPv4 network carried by the verified VPN interface.
 
@@ -206,7 +240,12 @@ def _verify_samba_listeners(interface: str) -> None:
             allowed.add(address)
     listeners = _samba_listeners()
     if not listeners:
+        run(["systemctl", "stop", "smbd.service"], check=False)
         raise RuntimeError("No Samba TCP/445 listener detected after start")
+    vpn_addresses = allowed - set(["127.0.0.1", "::1"])
+    if not any(address in vpn_addresses for address, _ in listeners):
+        run(["systemctl", "stop", "smbd.service"], check=False)
+        raise RuntimeError("No Samba TCP/445 listener bound to verified VPN address")
     for address, _ in listeners:
         if address in ("0.0.0.0", "::", "*") or address not in allowed:
             run(["systemctl", "stop", "smbd.service"], check=False)
@@ -273,7 +312,7 @@ def configure_samba(
     vpn_unit = str(state.get("openvpn_unit", ""))
     vpn_interface = str(state.get("openvpn_interface", ""))
     fqdn = str(state.get("fqdn", ""))
-    if not vpn_unit or not vpn_interface or not fqdn:
+    if state.get("openvpn_status") != "active_verified" or not vpn_unit or not vpn_interface or not fqdn:
         raise RuntimeError("VPN-bound Samba requires a verified OpenVPN profile in this run")
 
     if not prompt_bool(
@@ -282,6 +321,9 @@ def configure_samba(
     ):
         raise RuntimeError("Samba is required by this bootstrap profile; operator declined it")
 
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", vpn_interface):
+        raise RuntimeError("Unsafe VPN interface name for Samba/systemd configuration")
+    progress("[Samba] Ensuring packages without starting the vendor default listener...")
     # Prevent the package postinst from briefly exposing the vendor default SMB listener.
     run(["systemctl", "mask", "smbd.service", "nmbd.service"], check=False)
     try:
@@ -295,36 +337,57 @@ def configure_samba(
 
     if "root" in _samba_principals():
         raise RuntimeError("Samba passdb contains root; remove/review it before bootstrap")
+    progress("[Samba] Configuring local account and Samba password for dvestezar...")
     _ensure_unix_user(SAMBA_USER)
     _set_samba_password(SAMBA_USER, password)
+    progress("[Samba] Samba principal configured.")
 
     network = _select_vpn_network(vpn_interface)
-    backup_file(SMB_CONF, backup_dir)
-    atomic_write(SMB_CONF, render_config(fqdn, vpn_interface, str(network)), mode=0o644)
-    run(["testparm", "-s", str(SMB_CONF)])
+    files = render_config_files(fqdn, vpn_interface, str(network), ubuntu_major())
+    for path in files:
+        if path.is_symlink() or path.parent.is_symlink():
+            raise RuntimeError("Refusing symlink Samba configuration path: {}".format(path))
+        backup_file(path, backup_dir)
+    for path, content in files.items():
+        atomic_write(path, content, mode=0o644)
+        progress("[Samba] Configuration written: {}".format(path))
+    effective = run(["testparm", "-s", str(SMB_CONF)]).stdout
+    if "[root]" not in effective:
+        raise RuntimeError("Samba effective configuration does not contain [root]")
+    progress("[Samba] testparm: OK; root share included.")
+
+    backup_file(VPN_READY_HELPER, backup_dir)
+    atomic_write(
+        VPN_READY_HELPER,
+        Path(__file__).with_name("vpn_ready.py").read_text(encoding="utf-8"),
+        mode=0o644,
+    )
 
     dropin = Path("/etc/systemd/system/smbd.service.d/20-mybootstrap-vpn.conf")
     backup_file(dropin, backup_dir)
     atomic_write(
         dropin,
-        "[Unit]\nBindsTo={}\nPartOf={}\nAfter={}\n\n[Service]\nExecStartPre=/usr/bin/test -e /sys/class/net/{}\n".format(
-            vpn_unit,
-            vpn_unit,
-            vpn_unit,
-            vpn_interface,
-        ),
+        (
+            "[Unit]\nBindsTo={}\nPartOf={}\nAfter={}\n\n"
+            "[Service]\nTimeoutStartSec=150s\n"
+            "ExecStartPre=/usr/bin/python3 {} {} {}\n"
+        ).format(vpn_unit, vpn_unit, vpn_unit, VPN_READY_HELPER, vpn_interface, network),
         mode=0o644,
     )
     run(["systemctl", "daemon-reload"])
     if service_exists("nmbd.service"):
         run(["systemctl", "disable", "--now", "nmbd.service"], check=False)
+    progress("[Samba] Starting smbd with VPN readiness guard...")
     run(["systemctl", "enable", "--now", "smbd.service"])
+    progress("[Samba] Checking TCP/445 listener addresses...")
     _verify_samba_listeners(vpn_interface)
+    progress("[Samba] Testing dvestezar authentication and root share locally...")
     _verify_root_share(password)
 
+    state["samba_config_files"] = [str(path) for path in files]
     state["samba_user"] = SAMBA_USER
     state["samba_root_share"] = True
     state["samba_vpn_interface"] = vpn_interface
     state["samba_vpn_network"] = str(network)
-    print("Samba [root] verified on VPN {} ({}) only.".format(vpn_interface, network))
+    progress("[Samba] Root share verified on VPN {} ({}) only.".format(vpn_interface, network))
     return state

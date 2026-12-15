@@ -30,6 +30,7 @@ from .common import (
     service_exists,
     ssh_effective_ports,
 )
+from .runtime_log import progress
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -436,35 +437,101 @@ def _rewrite_global_sshd_directives(text: str, port: int) -> str:
     return "\n".join(output_lines).rstrip() + "\n"
 
 
+def _public_key_identity(line: str) -> str:
+    """Extract the algorithm and body of an unqualified SSH public-key line.
+
+    Args:
+        line: A public-key or authorized_keys line.
+
+    Returns:
+        Identity without comment, or an empty string for unsupported lines.
+    """
+    fields = line.strip().split()
+    if len(fields) < 2:
+        return ""
+    if not (fields[0] in ("ssh-rsa", "ssh-ed25519") or fields[0].startswith("ecdsa-sha2-")):
+        return ""
+    return " ".join(fields[:2])
+
+
+def root_authorized_key_status(
+    ssh_dir: Path = Path("/root/.ssh"),
+    key_path: Path = ASSETS / "ssh" / "root_authorized_key.pub",
+) -> Tuple[bool, str]:
+    """Read back the bundled root key and its authorization file permissions.
+
+    Args:
+        ssh_dir: Root SSH directory (overridable for verification tests).
+        key_path: Bundled public key asset.
+
+    Returns:
+        Pair of verified presence/permissions and a non-secret diagnostic.
+    """
+    target = ssh_dir / "authorized_keys"
+    try:
+        if key_path.is_symlink() or not key_path.is_file():
+            return False, "bundled public key missing or unsafe"
+        expected = _public_key_identity(key_path.read_text(encoding="utf-8"))
+        if not expected:
+            return False, "bundled public key invalid"
+        if ssh_dir.is_symlink() or target.is_symlink():
+            return False, "unsafe symlink in root SSH path"
+        if not target.is_file():
+            return False, "missing; scheduled for final import"
+        if not any(_public_key_identity(line) == expected
+                   for line in target.read_text(encoding="utf-8").splitlines()):
+            return False, "bundled key not authorized; scheduled for final import"
+        for path, mode in ((ssh_dir, 0o700), (target, 0o600)):
+            info = path.stat()
+            if info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != mode:
+                return False, "key present; root ownership/permissions need repair"
+    except (OSError, UnicodeError):
+        return False, "unable to read root key state"
+    return True, "present; root ownership and permissions verified"
+
+
 def install_root_authorized_key(backup_dir: Path) -> None:
-    """Add the project administrator public key to root without deleting others.
+    """Import the administrator public key once, preserve others, and verify it.
 
     Args:
         backup_dir: Per-run backup directory.
+
+    Raises:
+        RuntimeError: If the key, target paths or read-back verification fail.
     """
     ssh_dir = Path("/root/.ssh")
-    if ssh_dir.is_symlink():
-        raise RuntimeError("Refusing symlink /root/.ssh")
-    ssh_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(str(ssh_dir), 0o700)
-
     target = ssh_dir / "authorized_keys"
-    backup_file(target, backup_dir)
-    key = (ASSETS / "ssh" / "root_authorized_key.pub").read_text(encoding="utf-8").strip()
-    if not key.startswith(("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-")):
+    if ssh_dir.is_symlink() or target.is_symlink():
+        raise RuntimeError("Refusing symlink in root SSH path")
+    if target.exists() and not target.is_file():
+        raise RuntimeError("Root authorized_keys is not a regular file")
+    key_path = ASSETS / "ssh" / "root_authorized_key.pub"
+    key = key_path.read_text(encoding="utf-8").strip()
+    key_identity = _public_key_identity(key)
+    if not key_identity or len(key.splitlines()) != 1:
         raise RuntimeError("Bundled root public key has an unsupported format")
-    key_identity = " ".join(key.split()[:2])
+    run(["ssh-keygen", "-l", "-f", str(key_path)])
+    verified, _ = root_authorized_key_status()
+    if verified:
+        progress("[SSH] Root public key already authorized; import skipped.")
+        return
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    os.chown(str(ssh_dir), 0, 0)
+    os.chmod(str(ssh_dir), 0o700)
+    backup_file(target, backup_dir)
     lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
-    existing_identities = set()  # type: Set[str]
-    for line in lines:
-        fields = line.strip().split()
-        if len(fields) >= 2 and not line.lstrip().startswith("#"):
-            existing_identities.add(" ".join(fields[:2]))
-    if key_identity not in existing_identities:
+    if not any(_public_key_identity(line) == key_identity for line in lines):
         lines.append(key)
-        atomic_write(target, "\n".join(lines).rstrip() + "\n", mode=0o600)
+        atomic_write(target, "\n".join(lines).rstrip() + "\n", mode=0o600, owner_uid=0, owner_gid=0)
+        progress("[SSH] Root public key imported; existing keys preserved.")
     else:
+        os.chown(str(target), 0, 0)
         os.chmod(str(target), 0o600)
+        progress("[SSH] Existing root key retained; permissions repaired.")
+    verified, detail = root_authorized_key_status()
+    if not verified:
+        raise RuntimeError("Root authorized_keys verification failed: {}".format(detail))
+    progress("[SSH] Root public key read-back: OK (root:root, 0700/0600).")
 
 
 def _comment_global_sshd_directives(
@@ -668,8 +735,11 @@ def finalize_access(
     Returns:
         Updated state marking the staged access policy and reboot requirement.
     """
+    progress("[SSH] Checking/importing root administrator public key...")
     install_root_authorized_key(backup_dir)
+    progress("[SSH] Validating staged SSH port and root key-only policy...")
     configure_sshd_port(port, backup_dir)
+    progress("[UFW] Applying final access policy...")
     configure_ufw(port, state, backup_dir)
     state["ssh_port"] = port
     state["root_key_installed"] = True

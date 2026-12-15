@@ -18,6 +18,7 @@ from mybootstrap.common import (
     service_active,
 )
 from mybootstrap.runtime_log import configure_runtime_log, log_event
+from mybootstrap.system import root_authorized_key_status
 
 
 def _report(label: str, detail: str, passed: bool) -> int:
@@ -51,41 +52,6 @@ def _tcp445_addresses() -> Set[str]:
         if endpoint.endswith(":445") or endpoint.endswith("]:445"):
             result.add(endpoint.rsplit(":", 1)[0].strip("[]"))
     return result
-
-
-def _public_key_identity(line: str) -> str:
-    """Return the algorithm and base64 body used to compare public SSH keys.
-
-    Args:
-        line: One authorized_keys/public-key line.
-
-    Returns:
-        Stable ``algorithm base64`` identity, or an empty string for invalid input.
-    """
-    fields = line.strip().split()
-    if len(fields) < 2 or not fields[0].startswith(("ssh-", "ecdsa-", "sk-")):
-        return ""
-    return "{} {}".format(fields[0], fields[1])
-
-
-def _root_key_present() -> bool:
-    """Check that the exact bundled root administrator public key is authorized.
-
-    Returns:
-        ``True`` when the bundled public-key identity is present in
-        ``/root/.ssh/authorized_keys``.
-    """
-    target = Path("/root/.ssh/authorized_keys")
-    expected_file = Path(__file__).resolve().parent / "assets" / "ssh" / "root_authorized_key.pub"
-    if not target.exists() or target.is_symlink() or not expected_file.exists():
-        return False
-    expected = _public_key_identity(expected_file.read_text(encoding="utf-8"))
-    if not expected:
-        return False
-    for raw in target.read_text(encoding="utf-8").splitlines():
-        if _public_key_identity(raw) == expected:
-            return True
-    return False
 
 
 def _automatic_update_units_inactive() -> Tuple[bool, str]:
@@ -149,7 +115,8 @@ def main() -> int:
     failures += _report("SSH listener", str(ssh_port), ssh_port in ports)
     if ssh_port != 22:
         failures += _report("SSH port 22", "not listening" if 22 not in ports else "LISTENING", 22 not in ports)
-    failures += _report("Root authorized key", "present" if _root_key_present() else "missing", _root_key_present())
+    key_ok, key_detail = root_authorized_key_status()
+    failures += _report("Root authorized key", key_detail, key_ok)
 
     ufw = run(["ufw", "status", "verbose"], check=False).stdout
     ufw_ok = ufw.startswith("Status: active") and str(ssh_port) in ufw

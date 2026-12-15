@@ -59,3 +59,11 @@ The source uses Python 3.6-compatible language syntax and standard library only 
 - systemd active is process readiness, not tunnel readiness. After the unit becomes active, bootstrap waits up to 120 seconds for a deterministically attributable tun/tap/ovpn interface with an assigned address.
 - This separate wait intentionally covers profiles that first attempt one address family and only later establish the tunnel over another one.
 - A profile name already owned by state is reused without asking again. An unchanged active managed profile is never re-imported or restarted.
+
+
+## Samba split and final root SSH verification
+
+- Ubuntu 20+ uses an explicit Samba include for `smb.conf.d/000_init_dvestezar_access.conf`; Ubuntu 18 retains the single-file configuration. `testparm` must resolve the root share before smbd starts.
+- Samba systemd startup waits up to 120s for the previously verified VPN interface and IPv4 network, not merely for the OpenVPN unit to become active. Listener verification must include a VPN address, not only loopback.
+- Preflight reports root public-key presence and root ownership/permissions. Final access imports the bundled public key only when needed, preserves other authorized keys, and checks read-back before SSH/UFW cut-over. Postcheck uses the same verifier.
+- Confidential subprocess input uses the standard-library input argument alone; both output streams are omitted from persistent logs and failure messages when confidential stdin is supplied.

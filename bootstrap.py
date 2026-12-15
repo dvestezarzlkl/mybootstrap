@@ -36,6 +36,7 @@ from mybootstrap.system import (
     install_motd,
     install_sysapps,
     maybe_enable_contabo_ipv6,
+    root_authorized_key_status,
 )
 
 
@@ -84,6 +85,8 @@ def _preflight_summary() -> None:
     apparmor = run(["aa-status", "--enabled"], check=False).returncode == 0 if os.path.exists("/usr/sbin/aa-status") else None
     print("  AppArmor: {}".format("enabled" if apparmor else "not detected yet"))
     print("  SysApps: {}".format("present" if os.path.isdir("/opt/sys_apps") else "not installed"))
+    _, key_detail = root_authorized_key_status()
+    print("  Root SSH public key: {}".format(key_detail))
 
 
 def _checkpoint(state: Dict[str, object], stage: str) -> None:
@@ -127,6 +130,7 @@ def main() -> int:
     print("\nPlan")
     print("  FQDN: {}".format(fqdn))
     print("  Final SSH port: {}".format(ssh_port))
+    print("  Root SSH public key: verify/import in final pre-reboot stage")
     print("  Samba: dvestezar -> [root], root-equivalent, VPN-only")
     print("  OpenVPN: {}".format("yes" if use_openvpn else "no (Samba will remain unconfigured)"))
     print("  Backup CIFS: {}".format("yes" if use_backup else "no"))

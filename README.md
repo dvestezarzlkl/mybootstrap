@@ -1,6 +1,6 @@
 # mybootstrap
 
-Current bootstrap version: **0.2.0**.
+Current bootstrap version: **0.2.1**.
 
 Public console-first bootstrap for fresh Ubuntu VPS installations. It is intended for a local/VNC root console and hands ongoing server management to SysApps after provisioning.
 
@@ -53,3 +53,8 @@ Current status: source/unit/static verification is automated. A specific server 
 - OpenVPN ownership is identified by profile name, config path, systemd unit and normalized SHA-256. A matching active profile is verified and reused without re-import or restart.
 - Existing OpenVPN files that do not match state are treated as unmanaged/out-of-band and require an explicit adopt/reimport/bypass decision.
 - Persistent install/postcheck logs are written under `/var/log/mybootstrap/`; command stdin and imported OpenVPN/Samba/CIFS secrets are never logged.
+
+
+### Samba and root SSH provisioning
+
+Ubuntu 20+ keeps the VPN-bound Samba globals in `/etc/samba/smb.conf` and explicitly includes `/etc/samba/smb.conf.d/000_init_dvestezar_access.conf` for the administrator share. Ubuntu 18 retains the single-file layout. A bounded systemd pre-start helper waits for an address in the verified VPN network. Root SSH public-key presence is checked in preflight, imported only in the final access stage, and verified again after writing and reboot.
