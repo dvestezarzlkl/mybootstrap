@@ -27,7 +27,7 @@ from mybootstrap.openvpn import (
     configure_openvpn,
     validate_onefile,
 )
-from mybootstrap.samba import SMB_ACCESS_CONF, SMB_CONF, render_config, render_config_files
+from mybootstrap.samba import SMB_ACCESS_CONF, SMB_CONF, _allow_split_config_apparmor, _samba_failure_details, render_config, render_config_files
 from mybootstrap.runtime_log import _safe_argv
 from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple, root_authorized_key_status
 from mybootstrap.vpn_ready import has_vpn_address
@@ -433,6 +433,72 @@ KEY
 
 class SambaTests(unittest.TestCase):
     """Verify VPN binding and root-share identity invariants."""
+
+    def test_apparmor_local_rule_preserves_existing_rules(self) -> None:
+        """Extend only the expected local include, idempotently and narrowly."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            profile = directory / "usr.sbin.smbd"
+            local = directory / "local" / "usr.sbin.smbd"
+            local.parent.mkdir()
+            profile_text = "profile smbd {\n  #include if exists <local/usr.sbin.smbd>\n}\n"
+            profile.write_text(profile_text, encoding="utf-8")
+            local.write_text("# existing\n/srv/example/ r,\n", encoding="utf-8")
+            with mock.patch("mybootstrap.samba.command_exists", return_value=True):
+                with mock.patch("mybootstrap.samba.run") as parser:
+                    _allow_split_config_apparmor(directory / "backup", profile, local)
+                    _allow_split_config_apparmor(directory / "backup", profile, local)
+            text = local.read_text(encoding="utf-8")
+            self.assertEqual(text.count(str(SMB_ACCESS_CONF) + " r,"), 1)
+            self.assertIn("/srv/example/ r,", text)
+            self.assertEqual(profile.read_text(encoding="utf-8"), profile_text)
+            self.assertEqual(parser.call_count, 2)
+            self.assertEqual(parser.call_args[0][0], ["apparmor_parser", "-r", "-T", str(profile)])
+
+    def test_apparmor_missing_local_include_refuses_change(self) -> None:
+        """Do not edit packaged policy when its expected include is absent."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            profile = directory / "usr.sbin.smbd"
+            profile.write_text("profile smbd { }\n", encoding="utf-8")
+            local = directory / "local" / "usr.sbin.smbd"
+            with mock.patch("mybootstrap.samba.command_exists", return_value=True):
+                with mock.patch("mybootstrap.samba.run") as parser:
+                    with self.assertRaisesRegex(RuntimeError, "lacks the expected local include"):
+                        _allow_split_config_apparmor(directory / "backup", profile, local)
+            self.assertFalse(local.exists())
+            parser.assert_not_called()
+
+    def test_apparmor_parser_failure_restores_local_rule_file(self) -> None:
+        """Keep the original site policy if replacement cannot be loaded."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            profile = directory / "usr.sbin.smbd"
+            profile.write_text("profile smbd {\n include <local/usr.sbin.smbd>\n}\n", encoding="utf-8")
+            local = directory / "local" / "usr.sbin.smbd"
+            local.parent.mkdir()
+            previous = "/srv/example/ r,\n"
+            local.write_text(previous, encoding="utf-8")
+            with mock.patch("mybootstrap.samba.command_exists", return_value=True):
+                with mock.patch("mybootstrap.samba.run", side_effect=RuntimeError("parse failure")):
+                    with self.assertRaisesRegex(RuntimeError, "parse failure"):
+                        _allow_split_config_apparmor(directory / "backup", profile, local)
+            self.assertEqual(local.read_text(encoding="utf-8"), previous)
+
+    def test_samba_failure_diagnostics_include_apparmor_denial(self) -> None:
+        """Include recent smbd denials without unrelated kernel messages."""
+        results = [
+            subprocess.CompletedProcess(["systemctl"], 3, "service failed", ""),
+            subprocess.CompletedProcess(["journalctl"], 0, "journal event", ""),
+            subprocess.CompletedProcess(["tail"], 0, "cannot load config", ""),
+            subprocess.CompletedProcess(["journalctl"], 0,
+                'apparmor="DENIED" profile="smbd" name="/example.conf"\nunrelated kernel message', ""),
+        ]
+        with mock.patch("mybootstrap.samba.run", side_effect=results):
+            details = _samba_failure_details()
+        self.assertIn("cannot load config", details)
+        self.assertIn('profile="smbd"', details)
+        self.assertNotIn("unrelated kernel message", details)
 
     def test_split_samba_layout_and_ubuntu18_fallback(self) -> None:
         """Keep VPN globals in smb.conf and include a separate root share on 20+."""

@@ -11,6 +11,8 @@ import ipaddress
 import os
 import pwd
 import re
+import stat
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -18,6 +20,7 @@ from .common import (
     apt_install,
     atomic_write,
     backup_file,
+    command_exists,
     interface_addresses,
     ipv4_networks,
     prompt_bool,
@@ -32,6 +35,8 @@ SMB_CONF = Path("/etc/samba/smb.conf")
 SAMBA_USER = "dvestezar"
 SMB_ACCESS_CONF = SMB_CONF.parent / "smb.conf.d" / "000_init_dvestezar_access.conf"
 VPN_READY_HELPER = Path("/usr/local/lib/mybootstrap/vpn_ready.py")
+APPARMOR_SMBD_PROFILE = Path("/etc/apparmor.d/usr.sbin.smbd")
+APPARMOR_SMBD_LOCAL = Path("/etc/apparmor.d/local/usr.sbin.smbd")
 
 
 def _ensure_unix_user(username: str) -> None:
@@ -169,6 +174,88 @@ def render_config_files(
         SMB_ACCESS_CONF: "# Managed by mybootstrap: VPN-only administrator share.\n[root]\n" + share_text,
         SMB_CONF: global_text.rstrip() + "\n\n   include = {}\n".format(SMB_ACCESS_CONF),
     }
+
+
+def _allow_split_config_apparmor(
+    backup_dir: Path,
+    profile: Path = APPARMOR_SMBD_PROFILE,
+    local: Path = APPARMOR_SMBD_LOCAL,
+) -> None:
+    """Allow smbd to read only our split configuration through its local policy.
+
+    Keep the packaged profile and generated share rules untouched. Never
+    switch to complain mode or grant a wildcard filesystem permission.
+
+    Args:
+        backup_dir: Directory for backing up an existing local policy.
+        profile: Installed Samba AppArmor profile.
+        local: Site-specific include referenced by the installed profile.
+
+    Raises:
+        RuntimeError: If the policy cannot be safely extended or reloaded.
+    """
+    if not command_exists("apparmor_parser"):
+        raise RuntimeError("AppArmor parser unavailable for split Samba configuration")
+    if profile.is_symlink() or not profile.is_file():
+        raise RuntimeError("Expected Samba AppArmor profile missing or unsafe: {}".format(profile))
+    if local.is_symlink() or local.parent.is_symlink() or (local.exists() and not local.is_file()):
+        raise RuntimeError("Unsafe Samba AppArmor local include: {}".format(local))
+    profile_text = profile.read_text(encoding="utf-8")
+    if not re.search(
+        r"(?m)^\s*#?\s*include\s+(?:if\s+exists\s+)?<local/usr\.sbin\.smbd>\s*(?:#.*)?$",
+        profile_text,
+    ):
+        raise RuntimeError("Installed Samba AppArmor profile lacks the expected local include")
+    existed = local.exists()
+    previous = local.read_text(encoding="utf-8") if existed else ""
+    mode = stat.S_IMODE(local.stat().st_mode) if existed else 0o644
+    rule = "{} r,".format(SMB_ACCESS_CONF)
+    updated = previous
+    if not any(line.strip() == rule for line in previous.splitlines()):
+        updated = previous.rstrip() + "\n\n# mybootstrap: read the managed Samba share configuration.\n" + rule + "\n"
+        backup_file(local, backup_dir)
+        atomic_write(local, updated, mode=mode)
+    try:
+        # Force parsing the current on-disk rules rather than a cached policy.
+        run(["apparmor_parser", "-r", "-T", str(profile)], timeout=30)
+    except Exception:
+        if updated != previous:
+            if existed:
+                atomic_write(local, previous, mode=mode)
+            else:
+                local.unlink()
+        raise
+    progress("[Samba] AppArmor local read rule verified and profile reloaded.")
+
+
+def _samba_failure_details() -> str:
+    """Collect bounded service diagnostics and recent smbd AppArmor denials.
+
+    Returns:
+        Diagnostic text without reading credentials or configuration contents.
+    """
+    sections = []  # type: List[str]
+    probes = [
+        ("systemctl status", ["systemctl", "status", "--no-pager", "--full", "smbd.service"]),
+        ("service journal", ["journalctl", "-u", "smbd.service", "-n", "40", "--no-pager"]),
+        ("Samba log", ["tail", "-n", "60", "/var/log/samba/log.smbd"]),
+        ("kernel AppArmor denials", ["journalctl", "-k", "-b", "-n", "250", "--no-pager"]),
+    ]
+    for label, argv in probes:
+        try:
+            result = run(argv, check=False, timeout=10)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            sections.append("{}: unavailable".format(label))
+            continue
+        output = result.stdout.strip()
+        if label == "kernel AppArmor denials":
+            output = "\n".join(
+                line for line in output.splitlines()
+                if 'apparmor="DENIED"' in line and ('profile="smbd' in line or 'comm="smbd' in line)
+            )
+        if output:
+            sections.append("{}:\n{}".format(label, output[-5000:]))
+    return "\n\n".join(sections) if sections else "No Samba diagnostics available."
 
 
 def _select_vpn_network(interface: str) -> ipaddress.IPv4Network:
@@ -355,6 +442,8 @@ def configure_samba(
     if "[root]" not in effective:
         raise RuntimeError("Samba effective configuration does not contain [root]")
     progress("[Samba] testparm: OK; root share included.")
+    if SMB_ACCESS_CONF in files:
+        _allow_split_config_apparmor(backup_dir)
 
     backup_file(VPN_READY_HELPER, backup_dir)
     atomic_write(
@@ -378,7 +467,13 @@ def configure_samba(
     if service_exists("nmbd.service"):
         run(["systemctl", "disable", "--now", "nmbd.service"], check=False)
     progress("[Samba] Starting smbd with VPN readiness guard...")
-    run(["systemctl", "enable", "--now", "smbd.service"])
+    started = run(["systemctl", "enable", "--now", "smbd.service"], check=False)
+    if started.returncode != 0:
+        raise RuntimeError(
+            "Samba service failed to start ({}).\n{}\n\n{}".format(
+                started.returncode, started.stderr.strip(), _samba_failure_details()
+            )
+        )
     progress("[Samba] Checking TCP/445 listener addresses...")
     _verify_samba_listeners(vpn_interface)
     progress("[Samba] Testing dvestezar authentication and root share locally...")

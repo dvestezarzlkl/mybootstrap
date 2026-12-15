@@ -67,3 +67,7 @@ The source uses Python 3.6-compatible language syntax and standard library only 
 - Samba systemd startup waits up to 120s for the previously verified VPN interface and IPv4 network, not merely for the OpenVPN unit to become active. Listener verification must include a VPN address, not only loopback.
 - Preflight reports root public-key presence and root ownership/permissions. Final access imports the bundled public key only when needed, preserves other authorized keys, and checks read-back before SSH/UFW cut-over. Postcheck uses the same verifier.
 - Confidential subprocess input uses the standard-library input argument alone; both output streams are omitted from persistent logs and failure messages when confidential stdin is supplied.
+
+## Samba AppArmor integration
+
+The packaged smbd profile may permit `/etc/samba/*` but not nested configuration files. For the split layout, add the exact managed configuration path with read-only permission in `local/usr.sbin.smbd`, preserve existing site rules, verify the expected include, and reload the installed profile before starting smbd. Restore the original local file on parser failure. Keep the vendor profile and generated share rules unchanged. Do not disable or relax AppArmor. Collect bounded smbd status, journal, Samba log and relevant kernel denials on start failure.
