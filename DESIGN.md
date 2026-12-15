@@ -71,3 +71,7 @@ The source uses Python 3.6-compatible language syntax and standard library only 
 ## Samba AppArmor integration
 
 The packaged smbd profile may permit `/etc/samba/*` but not nested configuration files. For the split layout, add the exact managed configuration path with read-only permission in `local/usr.sbin.smbd`, preserve existing site rules, verify the expected include, and reload the installed profile before starting smbd. Restore the original local file on parser failure. Keep the vendor profile and generated share rules unchanged. Do not disable or relax AppArmor. Collect bounded smbd status, journal, Samba log and relevant kernel denials on start failure.
+
+## Samba point-to-point binding
+
+Samba 4.23.6 `source3/lib/interface.c` rejects probed interfaces without broadcast/loopback flags. Use an explicit verified IPv4 host/prefix, not the network address or tun device name. Never substitute wildcard binding. Persist the actual host/prefix in state, require that exact assignment at service startup and postcheck, and reject boundary addresses rather than invent a broader mask. Require a listener at that address and no other non-loopback listener; authenticate using the VPN address. On listener/authentication failure request stop/disable and report diagnostics. A changed VPN assignment requires rerunning bootstrap; no unmanaged dynamic configuration rewriting.

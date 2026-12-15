@@ -13,8 +13,9 @@ import pwd
 import re
 import stat
 import subprocess
+import time
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .common import (
     apt_install,
@@ -25,6 +26,7 @@ from .common import (
     ipv4_networks,
     prompt_bool,
     run,
+    service_active,
     service_exists,
     ubuntu_major,
 )
@@ -84,17 +86,23 @@ def _set_samba_password(username: str, password: str) -> None:
     run(["smbpasswd", "-e", username])
 
 
-def render_config(fqdn: str, vpn_interface: str, vpn_network: str) -> str:
+def render_config(fqdn: str, vpn_address: str, vpn_network: str) -> str:
     """Render the complete standalone Samba configuration used by bootstrap.
 
     Args:
         fqdn: Server FQDN used in the descriptive server string.
-        vpn_interface: Verified OpenVPN interface name.
+        vpn_address: Verified local VPN IPv4 address with prefix length.
         vpn_network: Verified IPv4 VPN network in CIDR form.
 
     Returns:
         Complete ``smb.conf`` text.
     """
+    address = ipaddress.IPv4Interface(vpn_address)
+    network = ipaddress.IPv4Network(vpn_network)
+    if address.network != network or address.ip in (network.network_address, network.broadcast_address):
+        raise RuntimeError("Samba requires a VPN host address with a non-boundary subnet prefix")
+    # Samba's interface enumeration skips non-broadcast POINTOPOINT devices.
+    # An explicit host/prefix selects its synthetic interface definition instead.
     netbios = fqdn.split(".", 1)[0][:15].upper()
     return """# Managed by mybootstrap. Ongoing management belongs to SysApps.
 [global]
@@ -111,7 +119,7 @@ def render_config(fqdn: str, vpn_interface: str, vpn_network: str) -> str:
    server min protocol = SMB2_02
    server signing = mandatory
 
-   interfaces = lo {vpn_interface} {vpn_network}
+   interfaces = 127.0.0.1/8 {vpn_address}
    bind interfaces only = yes
    hosts allow = 127.0.0.0/8 ::1 {vpn_network}
    hosts deny = ALL
@@ -139,7 +147,7 @@ def render_config(fqdn: str, vpn_interface: str, vpn_network: str) -> str:
    directory mask = 0750
 """.format(
         fqdn=fqdn,
-        vpn_interface=vpn_interface,
+        vpn_address=str(address),
         vpn_network=vpn_network,
         netbios=netbios,
         user=SAMBA_USER,
@@ -148,7 +156,7 @@ def render_config(fqdn: str, vpn_interface: str, vpn_network: str) -> str:
 
 def render_config_files(
     fqdn: str,
-    vpn_interface: str,
+    vpn_address: str,
     vpn_network: str,
     major: int,
 ) -> Dict[Path, str]:
@@ -156,7 +164,7 @@ def render_config_files(
 
     Args:
         fqdn: Server FQDN.
-        vpn_interface: Verified VPN interface.
+        vpn_address: Verified local VPN IPv4 address with prefix length.
         vpn_network: Verified IPv4 network in CIDR notation.
         major: Ubuntu major version; Ubuntu 18 retains the monolithic layout.
 
@@ -164,7 +172,7 @@ def render_config_files(
         Mapping of configuration paths to complete file contents. Write the
         included root-share file before the main file that references it.
     """
-    full = render_config(fqdn, vpn_interface, vpn_network)
+    full = render_config(fqdn, vpn_address, vpn_network)
     if major < 20:
         return {SMB_CONF: full}
     global_text, marker, share_text = full.partition("\n[root]\n")
@@ -292,57 +300,107 @@ def _select_vpn_network(interface: str) -> ipaddress.IPv4Network:
     return parsed
 
 
-def _samba_listeners() -> List[Tuple[str, int]]:
-    """Read current TCP 445 listener addresses from ``ss``.
+def _select_vpn_address(interface: str, network: ipaddress.IPv4Network) -> ipaddress.IPv4Interface:
+    """Select the actual local IPv4 host/prefix on the verified VPN device.
+
+    Args:
+        interface: Kernel interface name.
+        network: Previously verified VPN network.
 
     Returns:
-        List of ``(address, port)`` tuples for local TCP 445 sockets.
+        The unique host address and its original prefix.
+
+    Raises:
+        RuntimeError: If there is no unique usable host/prefix.
     """
-    process = run(["ss", "-H", "-ltnp"], check=False)
+    candidates = set()  # type: Set[ipaddress.IPv4Interface]
+    for name, address, prefix in interface_addresses(interface):
+        if name != interface or ":" in address:
+            continue
+        item = ipaddress.IPv4Interface("{}/{}".format(address, prefix))
+        if item.network == network:
+            candidates.add(item)
+    if len(candidates) != 1:
+        raise RuntimeError("Cannot select one local VPN IPv4 address on {}".format(interface))
+    selected = next(iter(candidates))
+    if selected.ip in (network.network_address, network.broadcast_address):
+        raise RuntimeError("Samba explicit host/prefix cannot represent this VPN subnet boundary")
+    return selected
+
+
+def _samba_listeners() -> List[Tuple[str, int]]:
+    """Read current TCP 445 listener addresses from ss.
+
+    Returns:
+        List of (address, port) tuples for local TCP 445 sockets.
+
+    Raises:
+        RuntimeError: If ss fails; a failed probe is not an empty listener set.
+    """
+    process = run(["ss", "-H", "-ltnp"], timeout=5)
     result = []  # type: List[Tuple[str, int]]
     for raw in process.stdout.splitlines():
         fields = raw.split()
         if len(fields) < 4:
             continue
         endpoint = fields[3]
-        if not (endpoint.endswith(":445") or endpoint.endswith("]:445")):
+        if not endpoint.endswith(":445"):
             continue
         host = endpoint.rsplit(":", 1)[0].strip("[]")
         result.append((host, 445))
     return result
 
 
-def _verify_samba_listeners(interface: str) -> None:
-    """Verify Samba listens only on loopback and current VPN addresses.
+def samba_listener_problem(listeners: Set[str], vpn_address: str) -> Optional[str]:
+    """Evaluate the same strict TCP/445 binding invariant at apply and postcheck.
+
+    Args:
+        listeners: All observed local TCP/445 listener addresses.
+        vpn_address: Expected local VPN IPv4 address, without prefix.
+
+    Returns:
+        Explanation of any missing or unsafe listener, otherwise None.
+    """
+    allowed = {"127.0.0.1", "::1", vpn_address}
+    unsafe = listeners - allowed
+    if unsafe:
+        return "Unsafe TCP/445 listener(s): {}".format(", ".join(sorted(unsafe)))
+    if vpn_address not in listeners:
+        return "No TCP/445 listener on expected VPN address {}".format(vpn_address)
+    return None
+
+
+def _verify_samba_listeners(interface: str, address: ipaddress.IPv4Interface) -> None:
+    """Wait briefly for exactly the expected VPN binding; reject unsafe binds immediately.
 
     Args:
         interface: Verified VPN interface name.
+        address: Exact local IPv4 host/prefix configured in smb.conf.
 
     Raises:
-        RuntimeError: If no listener exists or any listener is bound elsewhere.
+        RuntimeError: If binding is missing, unexpected, or the VPN address changed.
     """
-    allowed = set(["127.0.0.1", "::1"])  # type: Set[str]
-    for name, address, _ in interface_addresses(interface):
-        if name == interface:
-            allowed.add(address)
-    listeners = _samba_listeners()
-    if not listeners:
-        run(["systemctl", "stop", "smbd.service"], check=False)
-        raise RuntimeError("No Samba TCP/445 listener detected after start")
-    vpn_addresses = allowed - set(["127.0.0.1", "::1"])
-    if not any(address in vpn_addresses for address, _ in listeners):
-        run(["systemctl", "stop", "smbd.service"], check=False)
-        raise RuntimeError("No Samba TCP/445 listener bound to verified VPN address")
-    for address, _ in listeners:
-        if address in ("0.0.0.0", "::", "*") or address not in allowed:
-            run(["systemctl", "stop", "smbd.service"], check=False)
-            raise RuntimeError(
-                "Unsafe Samba TCP/445 listener {} detected; smbd was stopped".format(address)
-            )
+    expected = str(address.ip)
+    deadline = time.monotonic() + 10.0
+    while True:
+        observed = set(host for host, _ in _samba_listeners())
+        problem = samba_listener_problem(observed, expected)
+        if observed - {"127.0.0.1", "::1", expected}:
+            raise RuntimeError("{}; observed: {}".format(problem, ", ".join(sorted(observed))))
+        current = {"{}/{}".format(ip, prefix) for name, ip, prefix in interface_addresses(interface)
+                   if name == interface}
+        if str(address) not in current:
+            raise RuntimeError("VPN address changed while verifying Samba binding")
+        if problem is None:
+            progress("[Samba] TCP/445 listeners verified: {}".format(", ".join(sorted(observed))))
+            return
+        if not service_active("smbd.service") or time.monotonic() >= deadline:
+            raise RuntimeError("{}; observed: {}".format(problem, ", ".join(sorted(observed)) or "none"))
+        time.sleep(0.5)
 
 
-def _verify_root_share(password: str) -> None:
-    """Authenticate locally to ``[root]`` and list it through SMB3.
+def _verify_root_share(password: str, vpn_address: str) -> None:
+    """Authenticate through the actual VPN-bound address and list the root share.
 
     The test proves the Samba identity mapping and also exercises AppArmor share
     rules.  The password is placed only in a temporary 0600 auth file under
@@ -350,6 +408,7 @@ def _verify_root_share(password: str) -> None:
 
     Args:
         password: Samba password for ``dvestezar``.
+        vpn_address: Verified local VPN IPv4 address without prefix.
 
     Raises:
         RuntimeError: If smbclient cannot list the root share.
@@ -362,7 +421,7 @@ def _verify_root_share(password: str) -> None:
             mode=0o600,
         )
         process = run(
-            ["smbclient", "//127.0.0.1/root", "-A", str(auth), "-m", "SMB3", "-c", "ls"],
+            ["smbclient", "//{}/root".format(vpn_address), "-A", str(auth), "-m", "SMB3", "-c", "ls"],
             check=False,
             timeout=20,
         )
@@ -430,7 +489,9 @@ def configure_samba(
     progress("[Samba] Samba principal configured.")
 
     network = _select_vpn_network(vpn_interface)
-    files = render_config_files(fqdn, vpn_interface, str(network), ubuntu_major())
+    address = _select_vpn_address(vpn_interface, network)
+    progress("[Samba] Binding to verified local VPN address {} on {}.".format(address, vpn_interface))
+    files = render_config_files(fqdn, str(address), str(network), ubuntu_major())
     for path in files:
         if path.is_symlink() or path.parent.is_symlink():
             raise RuntimeError("Refusing symlink Samba configuration path: {}".format(path))
@@ -460,7 +521,7 @@ def configure_samba(
             "[Unit]\nBindsTo={}\nPartOf={}\nAfter={}\n\n"
             "[Service]\nTimeoutStartSec=150s\n"
             "ExecStartPre=/usr/bin/python3 {} {} {}\n"
-        ).format(vpn_unit, vpn_unit, vpn_unit, VPN_READY_HELPER, vpn_interface, network),
+        ).format(vpn_unit, vpn_unit, vpn_unit, VPN_READY_HELPER, vpn_interface, address),
         mode=0o644,
     )
     run(["systemctl", "daemon-reload"])
@@ -474,15 +535,25 @@ def configure_samba(
                 started.returncode, started.stderr.strip(), _samba_failure_details()
             )
         )
-    progress("[Samba] Checking TCP/445 listener addresses...")
-    _verify_samba_listeners(vpn_interface)
-    progress("[Samba] Testing dvestezar authentication and root share locally...")
-    _verify_root_share(password)
+    try:
+        progress("[Samba] Checking TCP/445 listener addresses...")
+        _verify_samba_listeners(vpn_interface, address)
+        progress("[Samba] Testing dvestezar authentication on VPN address {}...".format(address.ip))
+        _verify_root_share(password, str(address.ip))
+    except Exception as exc:
+        # Keep a root-equivalent share stopped and disabled when verification fails.
+        run(["systemctl", "disable", "--now", "smbd.service"], check=False)
+        raise RuntimeError(
+            "Samba verification failed; stop/disable requested.\n{}\n\n{}".format(
+                exc, _samba_failure_details()
+            )
+        )
 
     state["samba_config_files"] = [str(path) for path in files]
     state["samba_user"] = SAMBA_USER
     state["samba_root_share"] = True
     state["samba_vpn_interface"] = vpn_interface
     state["samba_vpn_network"] = str(network)
+    state["samba_vpn_address"] = str(address)
     progress("[Samba] Root share verified on VPN {} ({}) only.".format(vpn_interface, network))
     return state

@@ -27,7 +27,9 @@ from mybootstrap.openvpn import (
     configure_openvpn,
     validate_onefile,
 )
-from mybootstrap.samba import SMB_ACCESS_CONF, SMB_CONF, _allow_split_config_apparmor, _samba_failure_details, render_config, render_config_files
+from mybootstrap.samba import (SMB_ACCESS_CONF, SMB_CONF, _allow_split_config_apparmor, _samba_failure_details,
+                               _select_vpn_address, _samba_listeners, samba_listener_problem,
+                               render_config, render_config_files)
 from mybootstrap.runtime_log import _safe_argv
 from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple, root_authorized_key_status
 from mybootstrap.vpn_ready import has_vpn_address
@@ -100,15 +102,16 @@ class RootKeyTests(unittest.TestCase):
 class VpnReadyTests(unittest.TestCase):
     """Ensure Samba waits for an address rather than only an interface."""
 
-    def test_tunnel_must_have_address_in_expected_network(self) -> None:
-        """Accept only the expected interface and IPv4 network."""
-        network = ipaddress.IPv4Network("10.8.88.0/23")
-        payload = '[{"ifname":"tun0","addr_info":[{"family":"inet","local":"10.8.88.25"}]}]'
+    def test_tunnel_must_have_exact_expected_address(self) -> None:
+        """Fail closed if a reconnect assigns a different IP or prefix."""
+        expected = ipaddress.IPv4Interface("192.0.2.25/24")
+        payload = '[{"ifname":"tun0","addr_info":[{"family":"inet","local":"192.0.2.25","prefixlen":24}]}]'
         result = subprocess.CompletedProcess(["ip"], 0, payload, "")
         with mock.patch("mybootstrap.vpn_ready.subprocess.run", return_value=result):
-            self.assertTrue(has_vpn_address("tun0", network))
-            self.assertFalse(has_vpn_address("tun1", network))
-            self.assertFalse(has_vpn_address("tun0", ipaddress.IPv4Network("10.9.0.0/24")))
+            self.assertTrue(has_vpn_address("tun0", expected))
+            self.assertFalse(has_vpn_address("tun1", expected))
+            self.assertFalse(has_vpn_address("tun0", ipaddress.IPv4Interface("192.0.2.26/24")))
+            self.assertFalse(has_vpn_address("tun0", ipaddress.IPv4Interface("192.0.2.25/25")))
 
 
 class ValidationTests(unittest.TestCase):
@@ -503,7 +506,7 @@ class SambaTests(unittest.TestCase):
     def test_split_samba_layout_and_ubuntu18_fallback(self) -> None:
         """Keep VPN globals in smb.conf and include a separate root share on 20+."""
         for major in (20, 22, 24, 26):
-            files = render_config_files("gitea.example.net", "tun0", "10.8.88.0/23", major)
+            files = render_config_files("host.example.net", "192.0.2.25/24", "192.0.2.0/24", major)
             self.assertEqual(list(files), [SMB_ACCESS_CONF, SMB_CONF])
             self.assertIn("include = " + str(SMB_ACCESS_CONF), files[SMB_CONF])
             self.assertIn("bind interfaces only = yes", files[SMB_CONF])
@@ -511,16 +514,43 @@ class SambaTests(unittest.TestCase):
             self.assertIn("[root]", files[SMB_ACCESS_CONF])
             self.assertIn("valid users = dvestezar", files[SMB_ACCESS_CONF])
             self.assertIn("force user = root", files[SMB_ACCESS_CONF])
-        files = render_config_files("gitea.example.net", "tun0", "10.8.88.0/23", 18)
+        files = render_config_files("host.example.net", "192.0.2.25/24", "192.0.2.0/24", 18)
         self.assertEqual(list(files), [SMB_CONF])
         self.assertIn("[root]", files[SMB_CONF])
 
+    def test_explicit_vpn_host_prefix_is_selected(self) -> None:
+        """Use the host address rather than the point-to-point interface or subnet."""
+        entries = [("tun0", "192.0.2.25", 24), ("tun0", "2001:db8::1", 64)]
+        with mock.patch("mybootstrap.samba.interface_addresses", return_value=entries):
+            self.assertEqual(str(_select_vpn_address("tun0", ipaddress.IPv4Network("192.0.2.0/24"))),
+                             "192.0.2.25/24")
+        with self.assertRaises(RuntimeError):
+            render_config("host.example.net", "192.0.2.0/24", "192.0.2.0/24")
+        with self.assertRaises(RuntimeError):
+            render_config("host.example.net", "192.0.2.25/32", "192.0.2.25/32")
+
+    def test_listener_checks_reject_loopback_only_and_wildcards(self) -> None:
+        """Require the exact VPN listener and reject every unexpected address."""
+        self.assertIsNone(samba_listener_problem({"127.0.0.1", "192.0.2.25"}, "192.0.2.25"))
+        self.assertIsNotNone(samba_listener_problem({"127.0.0.1"}, "192.0.2.25"))
+        for unwanted in ("0.0.0.0", "::", "*", "198.51.100.10"):
+            self.assertIn("Unsafe", samba_listener_problem({"192.0.2.25", unwanted}, "192.0.2.25"))
+
+    def test_listener_parser_reads_local_endpoint(self) -> None:
+        """Parse real ss column layout including bracketed IPv6 endpoints."""
+        output = ("LISTEN 0 50 127.0.0.1:445 0.0.0.0:* users:((\"smbd\",pid=7,fd=1))\n"
+                  "LISTEN 0 50 192.0.2.25:445 0.0.0.0:*\n"
+                  "LISTEN 0 50 [::1]:445 [::]:*\n"
+                  "LISTEN 0 50 0.0.0.0:22 0.0.0.0:*\n")
+        with mock.patch("mybootstrap.samba.run", return_value=subprocess.CompletedProcess(["ss"], 0, output, "")):
+            self.assertEqual(set(_samba_listeners()), {("127.0.0.1", 445), ("192.0.2.25", 445), ("::1", 445)})
+
     def test_rendered_config_is_vpn_bound(self) -> None:
         """Bind only to loopback/VPN and map dvestezar to Unix root."""
-        config = render_config("gitea.zlkl.tech", "tun0", "10.8.88.0/23")
+        config = render_config("host.example.net", "192.0.2.25/24", "192.0.2.0/24")
         self.assertIn("bind interfaces only = yes", config)
-        self.assertIn("interfaces = lo tun0 10.8.88.0/23", config)
-        self.assertIn("hosts allow = 127.0.0.0/8 ::1 10.8.88.0/23", config)
+        self.assertIn("interfaces = 127.0.0.1/8 192.0.2.25/24", config)
+        self.assertIn("hosts allow = 127.0.0.0/8 ::1 192.0.2.0/24", config)
         self.assertIn("valid users = dvestezar", config)
         self.assertIn("force user = root", config)
         self.assertNotIn("valid users = root", config)

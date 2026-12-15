@@ -19,6 +19,7 @@ from mybootstrap.common import (
 )
 from mybootstrap.runtime_log import configure_runtime_log, log_event
 from mybootstrap.system import root_authorized_key_status
+from mybootstrap.samba import samba_listener_problem
 
 
 def _report(label: str, detail: str, passed: bool) -> int:
@@ -147,15 +148,16 @@ def main() -> int:
         smbd_ok = service_active("smbd.service")
         failures += _report("smbd", "active" if smbd_ok else "inactive", smbd_ok)
         listeners = _tcp445_addresses()
-        wildcard = bool(listeners & set(["0.0.0.0", "::", "*"]))
         vpn_interface = str(state.get("samba_vpn_interface", ""))
-        vpn_addresses = set(
-            address
-            for name, address, _ in interface_addresses(vpn_interface)
+        configured = str(state.get("samba_vpn_address", ""))
+        vpn_addresses = {
+            "{}/{}".format(address, prefix)
+            for name, address, prefix in interface_addresses(vpn_interface)
             if name == vpn_interface
+        }
+        listener_ok = bool(configured) and configured in vpn_addresses and (
+            samba_listener_problem(listeners, configured.split("/", 1)[0]) is None
         )
-        allowed = vpn_addresses | set(["127.0.0.1", "::1"])
-        listener_ok = bool(listeners) and not wildcard and listeners.issubset(allowed)
         failures += _report("Samba TCP/445", ", ".join(sorted(listeners)) or "none", listener_ok)
 
     if bool(state.get("backup_cifs")):

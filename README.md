@@ -1,6 +1,6 @@
 # mybootstrap
 
-Current bootstrap version: **0.2.2**.
+Current bootstrap version: **0.2.3**.
 
 Public console-first bootstrap for fresh Ubuntu VPS installations. It is intended for a local/VNC root console and hands ongoing server management to SysApps after provisioning.
 
@@ -60,3 +60,5 @@ Current status: source/unit/static verification is automated. A specific server 
 Ubuntu 20+ keeps the VPN-bound Samba globals in `/etc/samba/smb.conf` and explicitly includes `/etc/samba/smb.conf.d/000_init_dvestezar_access.conf` for the administrator share. Ubuntu 18 retains the single-file layout. A bounded systemd pre-start helper waits for an address in the verified VPN network. Root SSH public-key presence is checked in preflight, imported only in the final access stage, and verified again after writing and reboot.
 
 For split Samba configuration, bootstrap adds only the managed share configuration's read rule to the existing AppArmor local include and reloads the packaged profile. AppArmor stays enforced; no broad filesystem exceptions are introduced. A failed smbd start reports service, Samba and recent kernel audit diagnostics.
+
+Samba uses the verified VPN **host address/prefix**, not a tun device name or network address: Samba excludes non-broadcast interfaces during normal discovery. The systemd guard checks that exact address on the same tunnel before startup. If a later VPN assignment changes, Samba fails closed; rerun bootstrap to refresh its managed address. Verification requires a real VPN listener and authenticates against it. Subnet-boundary addresses (including /31 and /32) are currently rejected rather than widening the bind configuration.

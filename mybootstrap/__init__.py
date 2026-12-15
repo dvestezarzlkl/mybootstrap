@@ -2,4 +2,4 @@
 
 __title__: str = "mybootstrap"
 __description__: str = "ZLKL server bootstrap / Ubuntu provisioning"
-__version__: str = "0.2.2"
+__version__: str = "0.2.3"
