@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
+from mybootstrap.cifs import _ensure_mountpoint, _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
 from mybootstrap.common import resolve_addresses, run, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
 from mybootstrap.openvpn import (
     _changed_vpn_interfaces,
@@ -573,6 +573,46 @@ class CifsTests(unittest.TestCase):
         self.assertIn("x-systemd.requires=openvpn-client@zlkl.service", entry)
         self.assertIn("credentials=/root/.backupsmbcred", entry)
 
+
+    def test_stacked_autofs_and_cifs_mount_is_recognized(self) -> None:
+        """findmnt lists both autofs and its live CIFS mount on one target."""
+        for output in ("autofs systemd-1\ncifs   //192.0.2.3/all\n",
+                       "cifs //192.0.2.3/all\nautofs systemd-1\n"):
+            completed = subprocess.CompletedProcess(["findmnt"], 0, output, "")
+            with mock.patch("mybootstrap.cifs.run", return_value=completed):
+                self.assertEqual(_mounted_source("/mnt/backups_all"), ("cifs", "//192.0.2.3/all"))
+
+    def test_autofs_only_is_not_real_mount(self) -> None:
+        """An idle automount must not be reported as a live CIFS filesystem."""
+        completed = subprocess.CompletedProcess(["findmnt"], 0, "autofs systemd-1\n", "")
+        with mock.patch("mybootstrap.cifs.run", return_value=completed):
+            self.assertIsNone(_mounted_source("/mnt/home"))
+
+    def test_existing_automount_is_not_traversed(self) -> None:
+        """Do not list an idle automount during an idempotent rerun."""
+        path = mock.Mock(spec=Path)
+        path.is_symlink.return_value = False
+        completed = subprocess.CompletedProcess(["findmnt"], 0, "autofs systemd-1\n", "")
+        with mock.patch("mybootstrap.cifs.run", return_value=completed):
+            _ensure_mountpoint(path)
+        path.iterdir.assert_not_called()
+        path.mkdir.assert_not_called()
+        path.exists.assert_not_called()
+
+    def test_ambiguous_real_mounts_are_rejected(self) -> None:
+        """Never silently select a CIFS mount from conflicting real layers."""
+        output = "autofs systemd-1\ncifs //192.0.2.3/all\next4 /dev/example\n"
+        completed = subprocess.CompletedProcess(["findmnt"], 0, output, "")
+        with mock.patch("mybootstrap.cifs.run", return_value=completed):
+            with self.assertRaisesRegex(RuntimeError, "Multiple real filesystems"):
+                _mounted_source("/mnt/backups_all")
+
+    def test_findmnt_error_is_not_an_empty_mountpoint(self) -> None:
+        """An unsuccessful probe must not permit destructive assumptions."""
+        completed = subprocess.CompletedProcess(["findmnt"], 2, "", "probe failed")
+        with mock.patch("mybootstrap.cifs.run", return_value=completed):
+            with self.assertRaisesRegex(RuntimeError, "findmnt failed"):
+                _mounted_source("/mnt/home")
 
     def test_exact_mountpoint_query_uses_findmnt_m(self) -> None:
         """Use findmnt -M so an unmounted directory is not mistaken for rootfs."""

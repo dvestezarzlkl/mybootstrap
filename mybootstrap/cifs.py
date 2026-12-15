@@ -10,6 +10,7 @@ import getpass
 import ipaddress
 import os
 import stat
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -23,6 +24,7 @@ from .common import (
     run,
     ubuntu_major,
 )
+from .runtime_log import progress
 
 
 FSTAB = Path("/etc/fstab")
@@ -59,23 +61,51 @@ def parse_fstab(text: str) -> Dict[str, List[str]]:
     return result
 
 
-def _mounted_source(target: str) -> Optional[Tuple[str, str]]:
-    """Return the live filesystem type/source mounted at a managed target.
+def _mount_entries(target: str) -> List[Tuple[str, str]]:
+    """Read each exact mountpoint entry, including a systemd autofs layer.
 
     Args:
         target: Absolute mountpoint path.
 
     Returns:
-        ``(fstype, source)`` for a real mount, otherwise ``None``.  The automount
-        pseudo-filesystem itself is ignored.
+        Filesystem type/source pairs in findmnt output order.
+
+    Raises:
+        RuntimeError: If the probe fails or returns malformed records.
     """
-    process = run(["findmnt", "-n", "-M", target, "-o", "FSTYPE,SOURCE"], check=False)
-    if process.returncode != 0 or not process.stdout.strip():
-        return None
-    fields = process.stdout.strip().split(None, 1)
-    if len(fields) != 2 or fields[0] == "autofs":
-        return None
-    return fields[0], fields[1]
+    process = run(["findmnt", "-n", "-r", "-M", target, "-o", "FSTYPE,SOURCE"],
+                  check=False, timeout=5)
+    if process.returncode == 1 and not process.stdout.strip() and not process.stderr.strip():
+        return []
+    if process.returncode != 0:
+        raise RuntimeError("findmnt failed for {} (exit {})".format(target, process.returncode))
+    result = []  # type: List[Tuple[str, str]]
+    for raw in process.stdout.splitlines():
+        if not raw.strip():
+            continue
+        fields = raw.split(None, 1)
+        if len(fields) != 2 or not fields[1].strip():
+            raise RuntimeError("Malformed findmnt record for {}".format(target))
+        result.append((fields[0], fields[1].strip()))
+    return result
+
+
+def _mounted_source(target: str) -> Optional[Tuple[str, str]]:
+    """Find the real mount even when its automount pseudo-filesystem is listed too.
+
+    Args:
+        target: Absolute mountpoint path.
+
+    Returns:
+        The unique non-autofs filesystem type/source, or None if absent.
+
+    Raises:
+        RuntimeError: If multiple real mounts make the target ambiguous.
+    """
+    real = [entry for entry in _mount_entries(target) if entry[0] != "autofs"]
+    if len(real) > 1:
+        raise RuntimeError("Multiple real filesystems at {}; refusing ambiguous mount".format(target))
+    return real[0] if real else None
 
 
 def credentials_valid(path: Path) -> bool:
@@ -193,12 +223,16 @@ def _ensure_mountpoint(path: Path) -> None:
     """
     if path.is_symlink():
         raise RuntimeError("Refusing symlink mountpoint: {}".format(path))
+    # Inspect the mount table before traversing the directory. An autofs-only
+    # target is already managed; reading it could trigger a network mount.
+    if _mount_entries(str(path)):
+        return
     if not path.exists():
         path.mkdir(parents=True, mode=0o770)
         return
     if not path.is_dir():
         raise RuntimeError("Mountpoint is not a directory: {}".format(path))
-    if _mounted_source(str(path)) is None and any(path.iterdir()):
+    if any(path.iterdir()):
         raise RuntimeError("Unmounted mountpoint is not empty: {}".format(path))
 
 
@@ -371,22 +405,26 @@ def configure_backup(
         run(["systemctl", "daemon-reload"])
     for target, _ in SHARES:
         unit = _automount_unit(target)
-        run(["systemctl", "start", unit], check=False)
+        progress("[CIFS] Ensuring automount {}...".format(unit))
+        run(["systemctl", "start", unit], timeout=40)
 
     if input("Test backup mounts now? [Y/n]: ").strip().lower() not in ("n", "no", "ne"):
         for target, share in SHARES:
-            process = run(["ls", "-la", target], check=False, timeout=20)
-            live = _mounted_source(target)
             expected = ("cifs", "//{}/{}".format(server, share))
+            progress("[CIFS] Testing {} -> {}...".format(target, expected[1]))
+            try:
+                # Access the directory through autofs without logging its contents.
+                process = run(["stat", "-c", "%F", "--", target + "/."], check=False, timeout=40)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("Backup mount access timed out for {}".format(target))
+            live = _mounted_source(target)
             if process.returncode != 0 or live != expected:
                 raise RuntimeError(
-                    "Backup mount test failed for {} (live={!r}): {}".format(
-                        target,
-                        live,
-                        process.stderr.strip(),
+                    "Backup mount test failed for {} (exit={}, live={!r}): {}".format(
+                        target, process.returncode, live, process.stderr.strip()
                     )
                 )
-            print("Backup mount verified: {} -> {}".format(target, expected[1]))
+            progress("[CIFS] Backup mount verified: {} -> {}".format(target, expected[1]))
 
     if ubuntu_major() == 18:
         _install_ubuntu18_shutdown_guard(vpn_unit, backup_dir)

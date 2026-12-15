@@ -1,6 +1,6 @@
 # mybootstrap
 
-Current bootstrap version: **0.2.3**.
+Current bootstrap version: **0.2.4**.
 
 Public console-first bootstrap for fresh Ubuntu VPS installations. It is intended for a local/VNC root console and hands ongoing server management to SysApps after provisioning.
 
@@ -62,3 +62,5 @@ Ubuntu 20+ keeps the VPN-bound Samba globals in `/etc/samba/smb.conf` and explic
 For split Samba configuration, bootstrap adds only the managed share configuration's read rule to the existing AppArmor local include and reloads the packaged profile. AppArmor stays enforced; no broad filesystem exceptions are introduced. A failed smbd start reports service, Samba and recent kernel audit diagnostics.
 
 Samba uses the verified VPN **host address/prefix**, not a tun device name or network address: Samba excludes non-broadcast interfaces during normal discovery. The systemd guard checks that exact address on the same tunnel before startup. If a later VPN assignment changes, Samba fails closed; rerun bootstrap to refresh its managed address. Verification requires a real VPN listener and authenticates against it. Subnet-boundary addresses (including /31 and /32) are currently rejected rather than widening the bind configuration.
+
+CIFS verification handles systemd autofs and the real CIFS filesystem appearing together in `findmnt`. Reruns preserve live mounts and idle automounts without traversing them. Explicit access tests check the mounted source and do not list backup directory contents in installation logs.

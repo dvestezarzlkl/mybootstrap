@@ -75,3 +75,7 @@ The packaged smbd profile may permit `/etc/samba/*` but not nested configuration
 ## Samba point-to-point binding
 
 Samba 4.23.6 `source3/lib/interface.c` rejects probed interfaces without broadcast/loopback flags. Use an explicit verified IPv4 host/prefix, not the network address or tun device name. Never substitute wildcard binding. Persist the actual host/prefix in state, require that exact assignment at service startup and postcheck, and reject boundary addresses rather than invent a broader mask. Require a listener at that address and no other non-loopback listener; authenticate using the VPN address. On listener/authentication failure request stop/disable and report diagnostics. A changed VPN assignment requires rerunning bootstrap; no unmanaged dynamic configuration rewriting.
+
+## CIFS stacked mount verification
+
+Query the exact mountpoint with raw, line-oriented `findmnt` output. Ignore autofs records when identifying the real filesystem, reject multiple real filesystems, and distinguish probe errors from absent mounts. Do not traverse an existing automount while checking whether a directory is empty. Explicit verification accesses the target directory without listing backup filenames, uses a timeout longer than the configured mount timeout, and verifies the exact CIFS source. Preserve existing compatible fstab, credentials and mounts.
