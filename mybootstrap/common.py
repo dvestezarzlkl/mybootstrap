@@ -546,34 +546,39 @@ def global_addresses() -> Set[str]:
 
 
 def resolve_addresses(fqdn: str) -> Set[str]:
-    """Resolve public DNS A/AAAA records without consulting local /etc/hosts.
+    """Resolve public DNS A/AAAA records without consulting local NSS/hosts.
 
-    The bootstrap writes the server FQDN to 127.0.1.1 in /etc/hosts. NSS-based
-    helpers such as socket.getaddrinfo would therefore report that loopback
-    mapping instead of the real DNS records. dig deliberately queries DNS.
+    The local systemd-resolved stub may synthesize /etc/hosts entries even for
+    DNS clients, so diagnostics query public recursive resolvers directly.
 
     Args:
         fqdn: Fully-qualified domain name.
 
     Returns:
-        Set of valid IPv4/IPv6 answers returned by DNS. CNAME text and other
-        non-address output are ignored. Empty means no usable answer or no dig.
+        Set of valid IPv4/IPv6 answers from the first reachable public resolver.
     """
-    result = set()  # type: Set[str]
     if not command_exists("dig"):
-        return result
-    for record_type in ("A", "AAAA"):
-        process = run(["dig", "+short", record_type, fqdn], check=False)
-        if process.returncode != 0:
-            continue
-        for raw in process.stdout.splitlines():
-            value = raw.strip().rstrip(".")
-            try:
-                address = ipaddress.ip_address(value)
-            except ValueError:
+        return set()
+    for resolver in ("1.1.1.1", "8.8.8.8"):
+        result = set()  # type: Set[str]
+        for record_type in ("A", "AAAA"):
+            process = run(
+                ["dig", "+short", "@{}".format(resolver), record_type, fqdn],
+                check=False,
+                timeout=10,
+            )
+            if process.returncode != 0:
                 continue
-            result.add(str(address))
-    return result
+            for raw in process.stdout.splitlines():
+                value = raw.strip().rstrip(".")
+                try:
+                    address = ipaddress.ip_address(value)
+                except ValueError:
+                    continue
+                result.add(str(address))
+        if result:
+            return result
+    return set()
 
 def route_device(address: str) -> Optional[str]:
     """Determine the kernel-selected outgoing interface for one destination.

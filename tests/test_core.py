@@ -15,6 +15,7 @@ from unittest import mock
 from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
 from mybootstrap.common import resolve_addresses, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
 from mybootstrap.openvpn import (
+    _changed_vpn_interfaces,
     _determine_vpn_interface,
     _layout,
     _profile_sha256,
@@ -124,8 +125,8 @@ class RuntimeProbeTests(unittest.TestCase):
             resolved,
             set(["144.91.74.179", "2a02:c207:2384:3087::1"]),
         )
-        self.assertEqual(mocked_run.call_args_list[0][0][0][:3], ["dig", "+short", "A"])
-        self.assertEqual(mocked_run.call_args_list[1][0][0][:3], ["dig", "+short", "AAAA"])
+        self.assertEqual(mocked_run.call_args_list[0][0][0][:4], ["dig", "+short", "@1.1.1.1", "A"])
+        self.assertEqual(mocked_run.call_args_list[1][0][0][:4], ["dig", "+short", "@1.1.1.1", "AAAA"])
 
 class OpenVpnTests(unittest.TestCase):
     """Verify one-file OpenVPN validation without starting a VPN."""
@@ -181,37 +182,117 @@ nobind
             with mock.patch("builtins.input", return_value=entered):
                 self.assertEqual(_prompt_profile_action(), expected)
 
+    def test_interface_snapshot_detects_recreated_same_name(self) -> None:
+        """Treat changed ifindex as a recreated tunnel even when name is reused."""
+        changed = _changed_vpn_interfaces({"tun0": 7}, {"tun0": 11})
+        self.assertEqual(changed, set(["tun0"]))
+
     def test_interface_detection_prefers_new_openvpn_device(self) -> None:
         """Observe the interface OpenVPN created instead of asking the operator."""
-        with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0", "tun9"])):
+        with mock.patch(
+            "mybootstrap.openvpn._vpn_interface_snapshot",
+            return_value={"tun0": 12, "tun9": 9},
+        ):
             detected = _determine_vpn_interface(
                 "openvpn-client@test.service",
-                set(["tun9"]),
+                {"tun9": 9},
                 "client\nremote vpn.example.com 1194\ndev tun\n",
+                use_journal=False,
             )
         self.assertEqual(detected, "tun0")
 
     def test_interface_detection_uses_unit_journal_when_not_new(self) -> None:
         """Bind an existing tunnel to its unit using OpenVPN journal evidence."""
-        with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0", "tun9"])):
+        with mock.patch(
+            "mybootstrap.openvpn._vpn_interface_snapshot",
+            return_value={"tun0": 10, "tun9": 9},
+        ):
             with mock.patch("mybootstrap.openvpn._journal_vpn_interfaces", return_value=set(["tun9"])):
                 detected = _determine_vpn_interface(
                     "openvpn-client@test.service",
-                    set(["tun0", "tun9"]),
+                    {"tun0": 10, "tun9": 9},
                     "client\nremote vpn.example.com 1194\ndev tun\n",
                 )
         self.assertEqual(detected, "tun9")
 
     def test_interface_detection_refuses_ambiguous_runtime(self) -> None:
         """Return no interface when multiple tunnels cannot be tied to the unit."""
-        with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0", "tun9"])):
+        with mock.patch(
+            "mybootstrap.openvpn._vpn_interface_snapshot",
+            return_value={"tun0": 10, "tun9": 9},
+        ):
             with mock.patch("mybootstrap.openvpn._journal_vpn_interfaces", return_value=set()):
                 detected = _determine_vpn_interface(
                     "openvpn-client@test.service",
-                    set(["tun0", "tun9"]),
+                    {"tun0": 10, "tun9": 9},
                     "client\nremote vpn.example.com 1194\ndev tun\n",
                 )
         self.assertIsNone(detected)
+    def test_active_process_waits_for_delayed_tunnel_readiness(self) -> None:
+        """Wait beyond systemd active until a delayed tunnel receives an address."""
+        profile_text = """client
+remote vpn.example.com 1194
+<ca>
+CA
+</ca>
+<cert>
+CERT
+</cert>
+<key>
+KEY
+</key>
+dev tun
+"""
+        normalized = profile_text.strip() + "\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            config_dir = Path(temporary)
+            config_path = config_dir / "managed.conf"
+            config_path.write_text(normalized, encoding="utf-8")
+            state = {
+                "openvpn_profile": "managed",
+                "openvpn_unit": "openvpn-client@managed.service",
+                "openvpn_config": str(config_path),
+                "openvpn_config_sha256": _profile_sha256(normalized),
+                "openvpn_status": "configured",
+            }
+            completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
+            snapshots = [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {"tun0": 17},
+                {"tun0": 17},
+                {"tun0": 17},
+            ]
+            snapshot_index = {"value": 0}
+
+            def next_snapshot() -> dict:
+                """Return a tunnel only after several readiness checks."""
+                index = snapshot_index["value"]
+                snapshot_index["value"] = index + 1
+                return snapshots[min(index, len(snapshots) - 1)]
+
+            with mock.patch("mybootstrap.openvpn.apt_install"):
+                with mock.patch("mybootstrap.openvpn._layout", return_value=(config_dir, "openvpn-client@{}.service")):
+                    with mock.patch("mybootstrap.openvpn.input") as mocked_input:
+                        with mock.patch("mybootstrap.openvpn.run", return_value=completed) as mocked_run:
+                            with mock.patch("mybootstrap.openvpn.service_active", return_value=True):
+                                with mock.patch("mybootstrap.openvpn._vpn_interface_snapshot", side_effect=next_snapshot):
+                                    with mock.patch(
+                                        "mybootstrap.openvpn._interface_address_strings",
+                                        side_effect=lambda interface: ["10.8.88.25/23"] if interface == "tun0" else [],
+                                    ):
+                                        with mock.patch("mybootstrap.openvpn._journal_vpn_interfaces", return_value=set()):
+                                            with mock.patch("mybootstrap.openvpn.time.sleep"):
+                                                with mock.patch("mybootstrap.openvpn.save_state"):
+                                                    updated = configure_openvpn(state)
+        mocked_input.assert_not_called()
+        commands = [call_args[0][0] for call_args in mocked_run.call_args_list]
+        self.assertFalse(any("start" in command or "restart" in command for command in commands))
+        self.assertEqual(updated["openvpn_interface"], "tun0")
+        self.assertEqual(updated["openvpn_status"], "active_verified")
     def test_matching_managed_active_profile_skips_import_and_restart(self) -> None:
         """Reuse matching active state without reimporting or restarting OpenVPN."""
         profile_text = """client
@@ -243,14 +324,15 @@ dev tun
             completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
             with mock.patch("mybootstrap.openvpn.apt_install"):
                 with mock.patch("mybootstrap.openvpn._layout", return_value=(config_dir, "openvpn-client@{}.service")):
-                    with mock.patch("mybootstrap.openvpn.input", return_value=""):
+                    with mock.patch("mybootstrap.openvpn.input") as mocked_input:
                         with mock.patch("mybootstrap.openvpn.run", return_value=completed) as mocked_run:
                             with mock.patch("mybootstrap.openvpn.service_active", return_value=True):
-                                with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0"])):
+                                with mock.patch("mybootstrap.openvpn._vpn_interface_snapshot", return_value={"tun0": 7}):
                                     with mock.patch("mybootstrap.openvpn._interface_address_strings", return_value=["10.8.88.2/23"]):
                                         with mock.patch("mybootstrap.openvpn.save_state"):
                                             with mock.patch("mybootstrap.openvpn.read_profile_from_console") as mocked_import:
                                                 updated = configure_openvpn(state)
+        mocked_input.assert_not_called()
         mocked_import.assert_not_called()
         commands = [call_args[0][0] for call_args in mocked_run.call_args_list]
         self.assertFalse(any("start" in command or "restart" in command for command in commands))

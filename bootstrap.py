@@ -7,6 +7,7 @@ import sys
 import traceback
 from typing import Dict
 
+from mybootstrap import __description__, __title__, __version__
 from mybootstrap.cifs import configure_backup
 from mybootstrap.common import (
     load_state,
@@ -106,8 +107,10 @@ def main() -> int:
     """
     require_root()
     log_path = configure_runtime_log("bootstrap")
-    print("mybootstrap - console/VNC Ubuntu provisioning")
+    print("{} {}".format(__title__, __version__))
+    print(__description__)
     print("Installation log: {}".format(log_path))
+    log_event("starting {} {} - {}".format(__title__, __version__, __description__))
     print("SSH is not restarted until the final reboot. Keep the VNC console open.\n")
     _preflight_summary()
 

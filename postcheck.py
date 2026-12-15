@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
+from mybootstrap import __description__, __title__, __version__
 from mybootstrap.common import (
     command_exists,
     global_addresses,
@@ -121,6 +122,8 @@ def main() -> int:
         Zero when all critical invariants pass, otherwise one.
     """
     log_path = configure_runtime_log("postcheck")
+    print("{} {} postcheck".format(__title__, __version__))
+    print(__description__)
     print("Postcheck log: {}".format(log_path))
     state = load_state()
     if not state:

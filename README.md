@@ -1,5 +1,7 @@
 # mybootstrap
 
+Current bootstrap version: **0.2.0**.
+
 Public console-first bootstrap for fresh Ubuntu VPS installations. It is intended for a local/VNC root console and hands ongoing server management to SysApps after provisioning.
 
 ## Run
@@ -24,13 +26,13 @@ The bootstrap asks first for the server FQDN, final SSH port, and Samba password
 
 - base APT packages and Midnight Commander root configuration,
 - Czech UTF-8 locale, Prague timezone, Chrony/NTP verification,
-- FQDN and DNS diagnostic,
+- FQDN and public-DNS diagnostic (direct public resolver query, not local hosts/NSS),
 - automatic APT/unattended updates disabled (manual APT remains available),
 - AppArmor kept enabled,
 - optional Contabo `enable_ipv6` helper,
 - cleaned MC menu and fast local-only MOTD,
 - latest immutable stable SysApps release in `/opt/sys_apps`,
-- optional OpenVPN onefile client import (single-paste capture, secret-safe profile summary + SHA-256, Y=use / N=retry / Q=bypass, state-owned idempotent reruns),
+- optional OpenVPN onefile client import (single-paste capture, secret-safe profile summary + SHA-256, Y=use / N=retry / Q=bypass, state-owned idempotent reruns, delayed tunnel-readiness verification),
 - VPN-only root-equivalent Samba `[root]` share using `dvestezar`,
 - optional VPN-dependent backup CIFS automounts and Ubuntu 18 shutdown guard,
 - final root SSH public key + non-22 port + UFW cut-over immediately before reboot,

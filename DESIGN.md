@@ -51,3 +51,11 @@ The source uses Python 3.6-compatible language syntax and standard library only 
 - Secret boundary: command stdin is never logged. OpenVPN profile bodies, private keys, Samba passwords and CIFS credentials must never be written to state or logs.
 - State ownership: `/var/lib/mybootstrap/state.json` is the authoritative record of resources managed by this bootstrap. Discovery may verify runtime state, but must not silently claim unrelated manually created profiles/services.
 - OpenVPN lifecycle status uses at least `configured` and `active_verified`; the normalized profile SHA-256 is persisted before service start so a failed start remains attributable on the next run.
+
+
+## OpenVPN readiness
+
+- The bootstrap snapshots tunnel-like interfaces as name -> ifindex before a required start/restart. Reusing the same name with a new ifindex is treated as a recreated interface.
+- systemd active is process readiness, not tunnel readiness. After the unit becomes active, bootstrap waits up to 120 seconds for a deterministically attributable tun/tap/ovpn interface with an assigned address.
+- This separate wait intentionally covers profiles that first attempt one address family and only later establish the tunnel over another one.
+- A profile name already owned by state is reused without asking again. An unchanged active managed profile is never re-imported or restarted.

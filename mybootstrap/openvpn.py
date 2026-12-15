@@ -517,32 +517,56 @@ def _layout() -> Tuple[Path, str]:
     raise RuntimeError("No supported OpenVPN systemd client template found")
 
 
+def _vpn_interface_snapshot() -> Dict[str, int]:
+    """Return tunnel-like interface names mapped to their current ifindex.
+
+    The ifindex lets bootstrap detect a recreated tun0/tap0 even when OpenVPN
+    reuses the same interface name after a controlled restart.
+
+    Returns:
+        Mapping of tun/tap/ovpn interface name to kernel ifindex.
+    """
+    root = Path("/sys/class/net")
+    result = {}  # type: Dict[str, int]
+    if not root.is_dir():
+        return result
+    for path in root.iterdir():
+        if not path.name.startswith(("tun", "tap", "ovpn")):
+            continue
+        try:
+            result[path.name] = int((path / "ifindex").read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            continue
+    return result
+
+
 def _vpn_like_interfaces() -> Set[str]:
     """Return currently present Linux tunnel-like interface names.
 
     Returns:
-        Interface names beginning with tun, tap, or ovpn from sysfs.
+        Interface names beginning with tun, tap, or ovpn.
     """
-    root = Path("/sys/class/net")
-    if not root.is_dir():
-        return set()
-    return set(
-        path.name
-        for path in root.iterdir()
-        if path.name.startswith(("tun", "tap", "ovpn"))
-    )
+    return set(_vpn_interface_snapshot())
 
 
-def _candidate_vpn_interfaces(before: Set[str]) -> Set[str]:
-    """Find tunnel-like interfaces created after starting the selected profile.
+def _changed_vpn_interfaces(
+    before: Dict[str, int],
+    after: Dict[str, int],
+) -> Set[str]:
+    """Find new or kernel-recreated tunnel interfaces between two snapshots.
 
     Args:
-        before: Tunnel-like interface names present before OpenVPN start.
+        before: Interface-name to ifindex mapping captured before service action.
+        after: Current interface-name to ifindex mapping.
 
     Returns:
-        Newly present tunnel/tap/OpenVPN-like interface names.
+        Names absent before or present with a different ifindex afterward.
     """
-    return _vpn_like_interfaces() - before
+    return set(
+        name
+        for name, ifindex in after.items()
+        if name not in before or before[name] != ifindex
+    )
 
 def _profile_dev(text: str) -> Optional[str]:
     """Extract a concrete ``dev`` interface name from an OpenVPN profile.
@@ -584,30 +608,38 @@ def _journal_vpn_interfaces(unit: str) -> Set[str]:
     )
 
 
-def _determine_vpn_interface(unit: str, before: Set[str], text: str) -> Optional[str]:
+def _determine_vpn_interface(
+    unit: str,
+    before: Dict[str, int],
+    text: str,
+    use_journal: bool = True,
+) -> Optional[str]:
     """Determine the interface created or used by one OpenVPN systemd instance.
 
-    OpenVPN chooses the interface. Bootstrap only observes and verifies the
-    result so downstream Samba/UFW/CIFS policy can bind to the same device.
+    OpenVPN chooses the interface. Bootstrap observes the kernel interface map
+    and treats an ifindex change as recreation even if the name remains tun0.
 
     Args:
         unit: Exact OpenVPN systemd unit name.
-        before: Tunnel-like interfaces present before starting the unit.
+        before: Tunnel interface snapshot captured before service action.
         text: Validated OpenVPN profile text.
+        use_journal: Whether recent unit journal evidence may be consulted.
 
     Returns:
         Unambiguous interface name, otherwise None.
     """
-    current = _vpn_like_interfaces()
-    created = current - before
-    if len(created) == 1:
-        return sorted(created)[0]
+    current_snapshot = _vpn_interface_snapshot()
+    current = set(current_snapshot)
+    changed = _changed_vpn_interfaces(before, current_snapshot)
+    if len(changed) == 1:
+        return sorted(changed)[0]
     concrete = _profile_dev(text)
     if concrete and concrete in current:
         return concrete
-    journal = _journal_vpn_interfaces(unit) & current
-    if len(journal) == 1:
-        return sorted(journal)[0]
+    if use_journal:
+        journal = _journal_vpn_interfaces(unit) & current
+        if len(journal) == 1:
+            return sorted(journal)[0]
     if len(current) == 1:
         return sorted(current)[0]
     return None
@@ -644,10 +676,11 @@ def _service_failure_details(unit: str) -> str:
 def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
     """Install/import one OpenVPN client and verify its managed runtime state.
 
-    A profile already proven by state hash is never re-imported.  An already
-    active matching unit is never restarted; bootstrap only re-verifies its
-    interface and address. Existing files not proven by state are treated as
-    unmanaged/out-of-band and require an explicit adopt/reimport/bypass choice.
+    A profile already proven by state hash is never re-imported. An already
+    active matching unit is never restarted. Service active state is treated
+    only as process readiness; tunnel/interface/address readiness is verified
+    separately because OpenVPN may spend significant time negotiating/failing
+    over one address family before establishing the actual tunnel.
 
     Args:
         state: Mutable non-secret bootstrap state.
@@ -656,22 +689,24 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
         Updated state containing managed profile, unit, digest, and interface.
 
     Raises:
-        RuntimeError: If the service fails or an unambiguous VPN interface/address
-        cannot be verified.
+        RuntimeError: If the service fails or the VPN tunnel cannot become ready.
     """
     progress("[OpenVPN] Ensuring package and systemd client template...")
     apt_install(["openvpn"], prevent_service_start=True)
     run(["systemctl", "daemon-reload"])
 
     managed_default = str(state.get("openvpn_profile", "")).strip()
-    while True:
-        suffix = " [{}]".format(managed_default) if managed_default else ""
-        raw_profile = input("OpenVPN profile name{}: ".format(suffix)).strip() or managed_default
-        if not raw_profile:
-            print("OpenVPN profile name is required.")
-            continue
-        profile = validate_profile_name(raw_profile)
-        break
+    if managed_default:
+        profile = validate_profile_name(managed_default)
+        progress("[OpenVPN] Managed profile from state: {}".format(profile))
+    else:
+        while True:
+            raw_profile = input("OpenVPN profile name: ").strip()
+            if not raw_profile:
+                print("OpenVPN profile name is required.")
+                continue
+            profile = validate_profile_name(raw_profile)
+            break
 
     config_dir, unit_template = _layout()
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -744,10 +779,11 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
     _remember_managed_profile(state, profile, unit, config_path, text, "configured")
     progress("[OpenVPN] Managed profile state saved: sha256 {}".format(_profile_sha256(text)))
 
-    before = _vpn_like_interfaces()
+    before = _vpn_interface_snapshot()
     progress(
         "[OpenVPN] Interface snapshot before service: {}".format(
-            ", ".join(sorted(before)) if before else "none"
+            ", ".join("{}#{}".format(name, before[name]) for name in sorted(before))
+            if before else "none"
         )
     )
 
@@ -765,10 +801,7 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
         service_was_active = service_active(unit)
         verb = "restart" if service_was_active else "start"
         progress("[OpenVPN] {} {}...".format(verb.capitalize(), unit))
-        started = run(
-            ["systemctl", verb, unit],
-            check=False,
-        )
+        started = run(["systemctl", verb, unit], check=False)
         if started.returncode != 0:
             details = _service_failure_details(unit)
             raise RuntimeError(
@@ -795,59 +828,74 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
                 _service_failure_details(unit)
             )
         )
-    progress("[OpenVPN] Service is active.")
+    progress("[OpenVPN] Service is active; waiting for actual tunnel readiness.")
 
-    after = _vpn_like_interfaces()
-    created = after - before
-    progress(
-        "[OpenVPN] Interface snapshot after service: {}; new: {}".format(
-            ", ".join(sorted(after)) if after else "none",
-            ", ".join(sorted(created)) if created else "none",
-        )
-    )
-
-    interface = None  # type: Optional[str]
     remembered = str(state.get("openvpn_interface", "")).strip()
-    if managed_unchanged and remembered and remembered in after:
-        interface = remembered
-        progress("[OpenVPN] Reusing previously verified interface {}.".format(interface))
-    if interface is None:
-        interface = _determine_vpn_interface(unit, before, text)
-    if not interface:
-        raise RuntimeError(
-            "OpenVPN is active but its interface cannot be determined automatically. "
-            "Visible VPN-like interfaces: {}.\n{}".format(
-                ", ".join(sorted(after)) if after else "none",
-                _service_failure_details(unit),
-            )
-        )
-    progress("[OpenVPN] Detected interface: {}".format(interface))
-
-    progress("[OpenVPN] Waiting for an address on {} (max 20 s)...".format(interface))
-    address_started = time.time()
-    address_deadline = address_started + 20.0
-    next_address_notice = address_started + 5.0
-    addresses = _interface_address_strings(interface)
-    while time.time() < address_deadline and not addresses:
-        now = time.time()
-        if now >= next_address_notice:
-            progress(
-                "[OpenVPN] Still waiting for {} address... {} s".format(
-                    interface,
-                    int(now - address_started),
+    tunnel_started = time.time()
+    tunnel_deadline = tunnel_started + 120.0
+    next_tunnel_notice = tunnel_started
+    interface = None  # type: Optional[str]
+    addresses = []  # type: List[str]
+    last_snapshot = _vpn_interface_snapshot()
+    while time.time() < tunnel_deadline:
+        if not service_active(unit):
+            raise RuntimeError(
+                "OpenVPN process stopped before tunnel became ready.\n{}".format(
+                    _service_failure_details(unit)
                 )
             )
-            next_address_notice = now + 5.0
+        last_snapshot = _vpn_interface_snapshot()
+        changed = _changed_vpn_interfaces(before, last_snapshot)
+        if managed_unchanged and remembered and remembered in last_snapshot:
+            candidate = remembered
+        else:
+            candidate = _determine_vpn_interface(unit, before, text, use_journal=False)
+        if candidate:
+            candidate_addresses = _interface_address_strings(candidate)
+            if candidate_addresses:
+                interface = candidate
+                addresses = candidate_addresses
+                break
+        now = time.time()
+        if now >= next_tunnel_notice:
+            elapsed = int(now - tunnel_started)
+            progress(
+                "[OpenVPN] Waiting for tunnel... {} s; interfaces: {}; new/recreated: {}".format(
+                    elapsed,
+                    ", ".join("{}#{}".format(name, last_snapshot[name]) for name in sorted(last_snapshot))
+                    if last_snapshot else "none",
+                    ", ".join(sorted(changed)) if changed else "none",
+                )
+            )
+            journal_candidate = _determine_vpn_interface(unit, before, text, use_journal=True)
+            if journal_candidate:
+                journal_addresses = _interface_address_strings(journal_candidate)
+                if journal_addresses:
+                    interface = journal_candidate
+                    addresses = journal_addresses
+                    break
+            next_tunnel_notice = now + 5.0
         time.sleep(1.0)
-        addresses = _interface_address_strings(interface)
-    if not addresses:
+
+    if not interface or not addresses:
         raise RuntimeError(
-            "OpenVPN interface {} has no address.\n{}".format(
-                interface,
+            "OpenVPN service is active but no verified tunnel with an address became ready "
+            "within 120 seconds. Visible VPN-like interfaces: {}.\n{}".format(
+                ", ".join(sorted(last_snapshot)) if last_snapshot else "none",
                 _service_failure_details(unit),
             )
         )
 
+    after = _vpn_interface_snapshot()
+    changed = _changed_vpn_interfaces(before, after)
+    progress(
+        "[OpenVPN] Tunnel ready. Interface snapshot after service: {}; new/recreated: {}".format(
+            ", ".join("{}#{}".format(name, after[name]) for name in sorted(after))
+            if after else "none",
+            ", ".join(sorted(changed)) if changed else "none",
+        )
+    )
+    progress("[OpenVPN] Detected interface: {}".format(interface))
     progress("[OpenVPN] Interface {} address(es): {}".format(interface, ", ".join(addresses)))
     state["openvpn_interface"] = interface
     state["openvpn_interface_addresses"] = addresses
