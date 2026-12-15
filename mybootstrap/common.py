@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
+from .runtime_log import log_command_result
+
+
 STATE_DIR = Path("/var/lib/mybootstrap")
 STATE_FILE = STATE_DIR / "state.json"
 BACKUP_ROOT = Path("/var/backups/mybootstrap")
@@ -59,6 +62,7 @@ def run(
         timeout=timeout,
         env=environment,
     )
+    log_command_result(argv, process.returncode, process.stdout, process.stderr)
     if check and process.returncode != 0:
         raise RuntimeError(
             "Command failed ({}): {}\n{}".format(

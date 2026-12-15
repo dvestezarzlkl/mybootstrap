@@ -17,15 +17,37 @@ from mybootstrap.common import resolve_addresses, unit_file_exists, validate_fqd
 from mybootstrap.openvpn import (
     _determine_vpn_interface,
     _layout,
+    _profile_sha256,
     _profile_summary_lines,
     _prompt_profile_action,
     _read_hidden_tty_paste,
     _service_failure_details,
+    configure_openvpn,
     validate_onefile,
 )
 from mybootstrap.samba import render_config
+from mybootstrap.runtime_log import _safe_argv
 from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple
 
+
+class RuntimeLoggingTests(unittest.TestCase):
+    """Verify audit logging redacts secrets from command vectors."""
+
+    def test_safe_argv_redacts_secret_options(self) -> None:
+        """Redact both split and equals-form secret command arguments."""
+        rendered = _safe_argv([
+            "tool",
+            "--password",
+            "secret-one",
+            "--token=secret-two",
+            "--safe",
+            "visible",
+        ])
+        self.assertNotIn("secret-one", rendered)
+        self.assertNotIn("secret-two", rendered)
+        self.assertIn("--password <redacted>", rendered)
+        self.assertIn("--token=<redacted>", rendered)
+        self.assertIn("--safe visible", rendered)
 
 class ValidationTests(unittest.TestCase):
     """Verify operator input validation contracts."""
@@ -190,6 +212,50 @@ nobind
                     "client\nremote vpn.example.com 1194\ndev tun\n",
                 )
         self.assertIsNone(detected)
+    def test_matching_managed_active_profile_skips_import_and_restart(self) -> None:
+        """Reuse matching active state without reimporting or restarting OpenVPN."""
+        profile_text = """client
+remote vpn.example.com 1194
+<ca>
+CA
+</ca>
+<cert>
+CERT
+</cert>
+<key>
+KEY
+</key>
+dev tun
+"""
+        normalized = profile_text.strip() + "\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            config_dir = Path(temporary)
+            config_path = config_dir / "managed.conf"
+            config_path.write_text(normalized, encoding="utf-8")
+            state = {
+                "openvpn_profile": "managed",
+                "openvpn_unit": "openvpn-client@managed.service",
+                "openvpn_config": str(config_path),
+                "openvpn_config_sha256": _profile_sha256(normalized),
+                "openvpn_interface": "tun0",
+                "openvpn_status": "active_verified",
+            }
+            completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
+            with mock.patch("mybootstrap.openvpn.apt_install"):
+                with mock.patch("mybootstrap.openvpn._layout", return_value=(config_dir, "openvpn-client@{}.service")):
+                    with mock.patch("mybootstrap.openvpn.input", return_value=""):
+                        with mock.patch("mybootstrap.openvpn.run", return_value=completed) as mocked_run:
+                            with mock.patch("mybootstrap.openvpn.service_active", return_value=True):
+                                with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0"])):
+                                    with mock.patch("mybootstrap.openvpn._interface_address_strings", return_value=["10.8.88.2/23"]):
+                                        with mock.patch("mybootstrap.openvpn.save_state"):
+                                            with mock.patch("mybootstrap.openvpn.read_profile_from_console") as mocked_import:
+                                                updated = configure_openvpn(state)
+        mocked_import.assert_not_called()
+        commands = [call_args[0][0] for call_args in mocked_run.call_args_list]
+        self.assertFalse(any("start" in command or "restart" in command for command in commands))
+        self.assertEqual(updated["openvpn_status"], "active_verified")
+        self.assertEqual(updated["openvpn_interface"], "tun0")
     def test_valid_inline_client_profile(self) -> None:
         """Accept a self-contained certificate client profile."""
         text = """client

@@ -16,6 +16,7 @@ from mybootstrap.common import (
     run,
     service_active,
 )
+from mybootstrap.runtime_log import configure_runtime_log, log_event
 
 
 def _report(label: str, detail: str, passed: bool) -> int:
@@ -119,6 +120,8 @@ def main() -> int:
     Returns:
         Zero when all critical invariants pass, otherwise one.
     """
+    log_path = configure_runtime_log("postcheck")
+    print("Postcheck log: {}".format(log_path))
     state = load_state()
     if not state:
         print("No /var/lib/mybootstrap/state.json found", file=sys.stderr)
@@ -154,8 +157,21 @@ def main() -> int:
         failures += _report("Contabo IPv6", "present" if have_v6 else "missing", have_v6)
 
     vpn_unit = str(state.get("openvpn_unit", ""))
-    if vpn_unit:
-        failures += _report("OpenVPN", vpn_unit, service_active(vpn_unit))
+    if vpn_unit and not bool(state.get("openvpn_bypassed")):
+        vpn_active = service_active(vpn_unit)
+        failures += _report("OpenVPN", vpn_unit, vpn_active)
+        vpn_interface = str(state.get("openvpn_interface", ""))
+        if vpn_interface:
+            addresses = [
+                "{}/{}".format(address, prefix)
+                for name, address, prefix in interface_addresses(vpn_interface)
+                if name == vpn_interface
+            ]
+            failures += _report(
+                "OpenVPN interface",
+                "{} {}".format(vpn_interface, ", ".join(addresses) if addresses else "no address"),
+                vpn_active and bool(addresses),
+            )
 
     if bool(state.get("samba_root_share")):
         smbd_ok = service_active("smbd.service")
@@ -192,7 +208,9 @@ def main() -> int:
     failed = _failed_units()
     failures += _report("Failed systemd units", "; ".join(failed) if failed else "none", not failed)
 
-    print("\nPostcheck: {}".format("PASS" if failures == 0 else "{} critical failure(s)".format(failures)))
+    summary = "PASS" if failures == 0 else "{} critical failure(s)".format(failures)
+    print("\nPostcheck: {}".format(summary))
+    log_event("postcheck result: {}".format(summary))
     return 0 if failures == 0 else 1
 
 

@@ -21,10 +21,14 @@ from .common import (
     interface_addresses,
     prompt_bool,
     run,
+    save_state,
     service_active,
     unit_file_exists,
     validate_profile_name,
 )
+
+
+from .runtime_log import log_event, progress
 
 
 DANGEROUS_DIRECTIVES = (
@@ -153,6 +157,29 @@ def validate_onefile(text: str) -> List[str]:
     return [parts[0].lower() for parts in directives if parts[0].lower() in DANGEROUS_DIRECTIVES]
 
 
+def _normalized_profile(text: str) -> str:
+    """Normalize OpenVPN profile text for storage and stable hashing.
+
+    Args:
+        text: Decoded OpenVPN profile text.
+
+    Returns:
+        Unix-newline text with outer whitespace removed and one trailing newline.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
+
+
+def _profile_sha256(text: str) -> str:
+    """Return SHA-256 of the normalized OpenVPN profile.
+
+    Args:
+        text: Decoded OpenVPN profile text.
+
+    Returns:
+        Lowercase hexadecimal SHA-256 digest.
+    """
+    return hashlib.sha256(_normalized_profile(text).encode("utf-8")).hexdigest()
+
 def _profile_summary_lines(text: str) -> List[str]:
     """Build a secret-safe summary of one normalized OpenVPN profile.
 
@@ -172,8 +199,8 @@ def _profile_summary_lines(text: str) -> List[str]:
         if len(remotes) > 1:
             remote += " (+{} more)".format(len(remotes) - 1)
     inline = _inline_tags(text)
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
-    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    normalized = _normalized_profile(text)
+    digest = _profile_sha256(text)
     return [
         "lines: {}".format(len(normalized.rstrip("\n").splitlines())),
         "bytes: {}".format(len(normalized.encode("utf-8"))),
@@ -382,6 +409,98 @@ def read_profile_from_console() -> Optional[str]:
         if action == "bypass":
             return None
 
+def _prompt_existing_profile_action(valid: bool) -> str:
+    """Choose how to handle an existing profile not proven by current state.
+
+    Args:
+        valid: Whether the existing file passes onefile structural validation.
+
+    Returns:
+        One of adopt, reimport, or bypass.
+    """
+    while True:
+        if valid:
+            raw = input("Existing profile action [A=adopt / R=reimport / Q=bypass] (R): ").strip().lower() or "r"
+            if raw in ("a", "adopt"):
+                return "adopt"
+        else:
+            raw = input("Existing invalid profile [R=reimport / Q=bypass] (R): ").strip().lower() or "r"
+        if raw in ("r", "retry", "reimport", "n", "no"):
+            return "reimport"
+        if raw in ("q", "quit", "b", "bypass"):
+            return "bypass"
+        print("Choose {}.".format("A, R, or Q" if valid else "R or Q"))
+
+
+def _state_matches_profile(
+    state: Dict[str, object],
+    profile: str,
+    config_path: Path,
+    text: str,
+) -> bool:
+    """Check that the current config is exactly the profile owned by state.
+
+    Args:
+        state: Persisted non-secret bootstrap state.
+        profile: Selected OpenVPN profile name.
+        config_path: Selected OpenVPN config path.
+        text: Current config text.
+
+    Returns:
+        True only when profile, path, and normalized SHA-256 all match state.
+    """
+    expected_hash = str(state.get("openvpn_config_sha256", ""))
+    return bool(
+        expected_hash
+        and str(state.get("openvpn_profile", "")) == profile
+        and str(state.get("openvpn_config", "")) == str(config_path)
+        and expected_hash == _profile_sha256(text)
+    )
+
+
+def _interface_address_strings(interface: str) -> List[str]:
+    """Return address/prefix strings currently assigned to one interface.
+
+    Args:
+        interface: Linux interface name.
+
+    Returns:
+        Sorted address/prefix strings for that interface.
+    """
+    return sorted(
+        "{}/{}".format(address, prefix)
+        for name, address, prefix in interface_addresses(interface)
+        if name == interface
+    )
+
+
+def _remember_managed_profile(
+    state: Dict[str, object],
+    profile: str,
+    unit: str,
+    config_path: Path,
+    text: str,
+    status: str,
+) -> None:
+    """Persist non-secret ownership metadata for one managed OpenVPN profile.
+
+    Args:
+        state: Mutable bootstrap state.
+        profile: Managed profile name.
+        unit: Managed systemd instance.
+        config_path: Managed configuration path.
+        text: Managed profile text used only to calculate its digest.
+        status: Lifecycle marker such as configured or active_verified.
+    """
+    state["openvpn_profile"] = profile
+    state["openvpn_unit"] = unit
+    state["openvpn_config"] = str(config_path)
+    state["openvpn_config_sha256"] = _profile_sha256(text)
+    state["openvpn_status"] = status
+    state["openvpn_managed"] = True
+    state.pop("openvpn_bypassed", None)
+    save_state(state)
+
 def _layout() -> Tuple[Path, str]:
     """Detect the installed OpenVPN systemd client layout.
 
@@ -523,29 +642,47 @@ def _service_failure_details(unit: str) -> str:
 
 
 def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
-    """Install OpenVPN, import/select a one-file profile, and verify it starts.
+    """Install/import one OpenVPN client and verify its managed runtime state.
+
+    A profile already proven by state hash is never re-imported.  An already
+    active matching unit is never restarted; bootstrap only re-verifies its
+    interface and address. Existing files not proven by state are treated as
+    unmanaged/out-of-band and require an explicit adopt/reimport/bypass choice.
 
     Args:
         state: Mutable non-secret bootstrap state.
 
     Returns:
-        Updated state containing profile, systemd unit, and detected interface.
+        Updated state containing managed profile, unit, digest, and interface.
 
     Raises:
-        RuntimeError: If the service fails or an unambiguous VPN interface cannot
-        be determined after start.
+        RuntimeError: If the service fails or an unambiguous VPN interface/address
+        cannot be verified.
     """
+    progress("[OpenVPN] Ensuring package and systemd client template...")
     apt_install(["openvpn"], prevent_service_start=True)
     run(["systemctl", "daemon-reload"])
-    profile = validate_profile_name(input("OpenVPN profile name: ").strip())
+
+    managed_default = str(state.get("openvpn_profile", "")).strip()
+    while True:
+        suffix = " [{}]".format(managed_default) if managed_default else ""
+        raw_profile = input("OpenVPN profile name{}: ".format(suffix)).strip() or managed_default
+        if not raw_profile:
+            print("OpenVPN profile name is required.")
+            continue
+        profile = validate_profile_name(raw_profile)
+        break
+
     config_dir, unit_template = _layout()
     config_dir.mkdir(parents=True, exist_ok=True)
     config_path = config_dir / (profile + ".conf")
     unit = unit_template.format(profile)
-
     text = None  # type: Optional[str]
+    managed_unchanged = False
+    config_changed = False
+
     if config_path.exists():
-        print("Existing OpenVPN profile found: {}".format(config_path))
+        progress("[OpenVPN] Existing profile found: {}".format(config_path))
         existing_text = config_path.read_text(encoding="utf-8")
         try:
             validate_onefile(existing_text)
@@ -553,28 +690,40 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
         except ValueError as exc:
             existing_valid = False
             print("Existing profile failed structural validation: {}".format(exc))
-        failed_before = run(["systemctl", "is-failed", "--quiet", unit], check=False).returncode == 0
-        if failed_before:
-            print("Previous OpenVPN start for this profile is in FAILED state.")
-        keep_default = existing_valid and not failed_before
-        if existing_valid and prompt_bool("Keep and retry the existing profile?", default=keep_default):
+
+        if existing_valid and _state_matches_profile(state, profile, config_path, existing_text):
+            managed_unchanged = True
             text = existing_text
+            progress("[OpenVPN] Managed profile hash matches state; import is skipped.")
         else:
-            if not prompt_bool("Replace it from console input?", default=True):
-                print("OpenVPN bypassed by operator.")
-                run(["systemctl", "disable", "--now", unit], check=False)
-                run(["systemctl", "reset-failed", unit], check=False)
+            if existing_valid:
+                print("WARNING: existing profile is not proven by current mybootstrap state/hash.")
+                _print_profile_summary(existing_text)
+            else:
+                print("WARNING: existing profile is invalid and will not be adopted automatically.")
+            action = _prompt_existing_profile_action(existing_valid)
+            if action == "bypass":
+                progress("[OpenVPN] Bypassed by operator; dependent Samba/CIFS steps will be skipped.")
                 state["openvpn_bypassed"] = True
+                save_state(state)
                 return state
-            text = read_profile_from_console()
+            if action == "adopt":
+                text = existing_text
+                config_changed = True
+                progress("[OpenVPN] Existing file adopted as managed profile; one controlled restart will apply it.")
+            else:
+                text = read_profile_from_console()
+                config_changed = text is not None
     else:
         text = read_profile_from_console()
+        config_changed = text is not None
 
     if text is None:
-        print("OpenVPN bypassed by operator; dependent Samba/CIFS steps will be skipped.")
+        progress("[OpenVPN] Bypassed by operator; dependent Samba/CIFS steps will be skipped.")
         run(["systemctl", "disable", "--now", unit], check=False)
         run(["systemctl", "reset-failed", unit], check=False)
         state["openvpn_bypassed"] = True
+        save_state(state)
         return state
 
     hooks = validate_onefile(text)
@@ -585,30 +734,60 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
         if not prompt_bool("Allow these profile hooks?", default=False):
             raise RuntimeError("OpenVPN hooks rejected")
 
-    if not config_path.exists() or config_path.read_text(encoding="utf-8") != text:
-        atomic_write(config_path, text, mode=0o600)
+    normalized = _normalized_profile(text)
+    if not config_path.exists() or config_path.read_text(encoding="utf-8") != normalized:
+        atomic_write(config_path, normalized, mode=0o600)
+        config_changed = True
     else:
         os.chmod(str(config_path), 0o600)
+    text = normalized
+    _remember_managed_profile(state, profile, unit, config_path, text, "configured")
+    progress("[OpenVPN] Managed profile state saved: sha256 {}".format(_profile_sha256(text)))
 
     before = _vpn_like_interfaces()
-    run(["systemctl", "daemon-reload"])
-    started = run(["systemctl", "enable", "--now", unit], check=False)
-    if started.returncode != 0:
-        details = _service_failure_details(unit)
-        raise RuntimeError(
-            "OpenVPN service failed to start.\n{}\n\n{}".format(
-                started.stderr.strip(),
-                details,
-            ).strip()
+    progress(
+        "[OpenVPN] Interface snapshot before service: {}".format(
+            ", ".join(sorted(before)) if before else "none"
         )
+    )
 
-    deadline = time.time() + 30.0
-    interface = None  # type: Optional[str]
-    while time.time() < deadline:
-        if service_active(unit):
-            interface = _determine_vpn_interface(unit, before, text)
-            if interface:
-                break
+    if managed_unchanged and service_active(unit) and not config_changed:
+        progress("[OpenVPN] Unit is already active with unchanged managed config; restart skipped.")
+        run(["systemctl", "enable", unit], check=False)
+    else:
+        run(["systemctl", "reset-failed", unit], check=False)
+        progress("[OpenVPN] Enabling systemd unit {}...".format(unit))
+        enabled = run(["systemctl", "enable", unit], check=False)
+        if enabled.returncode != 0:
+            raise RuntimeError(
+                "Cannot enable OpenVPN unit {}: {}".format(unit, enabled.stderr.strip())
+            )
+        service_was_active = service_active(unit)
+        verb = "restart" if service_was_active else "start"
+        progress("[OpenVPN] {} {}...".format(verb.capitalize(), unit))
+        started = run(
+            ["systemctl", verb, unit],
+            check=False,
+        )
+        if started.returncode != 0:
+            details = _service_failure_details(unit)
+            raise RuntimeError(
+                "OpenVPN service failed to {}.\n{}\n\n{}".format(
+                    verb,
+                    started.stderr.strip(),
+                    details,
+                ).strip()
+            )
+
+    progress("[OpenVPN] Waiting for systemd active state (max 30 s)...")
+    wait_started = time.time()
+    deadline = wait_started + 30.0
+    next_notice = wait_started + 5.0
+    while time.time() < deadline and not service_active(unit):
+        now = time.time()
+        if now >= next_notice:
+            progress("[OpenVPN] Still waiting for service... {} s".format(int(now - wait_started)))
+            next_notice = now + 5.0
         time.sleep(1.0)
     if not service_active(unit):
         raise RuntimeError(
@@ -616,18 +795,63 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
                 _service_failure_details(unit)
             )
         )
+    progress("[OpenVPN] Service is active.")
+
+    after = _vpn_like_interfaces()
+    created = after - before
+    progress(
+        "[OpenVPN] Interface snapshot after service: {}; new: {}".format(
+            ", ".join(sorted(after)) if after else "none",
+            ", ".join(sorted(created)) if created else "none",
+        )
+    )
+
+    interface = None  # type: Optional[str]
+    remembered = str(state.get("openvpn_interface", "")).strip()
+    if managed_unchanged and remembered and remembered in after:
+        interface = remembered
+        progress("[OpenVPN] Reusing previously verified interface {}.".format(interface))
+    if interface is None:
+        interface = _determine_vpn_interface(unit, before, text)
     if not interface:
-        available = sorted(_vpn_like_interfaces())
         raise RuntimeError(
             "OpenVPN is active but its interface cannot be determined automatically. "
             "Visible VPN-like interfaces: {}.\n{}".format(
-                ", ".join(available) if available else "none",
+                ", ".join(sorted(after)) if after else "none",
                 _service_failure_details(unit),
             )
         )
-    state["openvpn_profile"] = profile
-    state["openvpn_unit"] = unit
-    state["openvpn_config"] = str(config_path)
+    progress("[OpenVPN] Detected interface: {}".format(interface))
+
+    progress("[OpenVPN] Waiting for an address on {} (max 20 s)...".format(interface))
+    address_started = time.time()
+    address_deadline = address_started + 20.0
+    next_address_notice = address_started + 5.0
+    addresses = _interface_address_strings(interface)
+    while time.time() < address_deadline and not addresses:
+        now = time.time()
+        if now >= next_address_notice:
+            progress(
+                "[OpenVPN] Still waiting for {} address... {} s".format(
+                    interface,
+                    int(now - address_started),
+                )
+            )
+            next_address_notice = now + 5.0
+        time.sleep(1.0)
+        addresses = _interface_address_strings(interface)
+    if not addresses:
+        raise RuntimeError(
+            "OpenVPN interface {} has no address.\n{}".format(
+                interface,
+                _service_failure_details(unit),
+            )
+        )
+
+    progress("[OpenVPN] Interface {} address(es): {}".format(interface, ", ".join(addresses)))
     state["openvpn_interface"] = interface
-    print("OpenVPN active: {} on {}".format(unit, interface))
+    state["openvpn_interface_addresses"] = addresses
+    _remember_managed_profile(state, profile, unit, config_path, text, "active_verified")
+    progress("[OpenVPN] Verified managed runtime: {} on {}.".format(unit, interface))
+    log_event("OpenVPN active_verified profile={} unit={} interface={}".format(profile, unit, interface))
     return state

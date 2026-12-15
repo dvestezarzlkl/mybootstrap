@@ -21,6 +21,7 @@ from mybootstrap.common import (
     validate_port,
 )
 from mybootstrap.openvpn import configure_openvpn
+from mybootstrap.runtime_log import configure_runtime_log, current_log_path, log_event, progress
 from mybootstrap.samba import configure_samba
 from mybootstrap.system import (
     apt_update_and_packages,
@@ -93,6 +94,7 @@ def _checkpoint(state: Dict[str, object], stage: str) -> None:
     """
     state["last_completed_stage"] = stage
     save_state(state)
+    log_event("checkpoint completed: {}".format(stage))
 
 
 def main() -> int:
@@ -103,7 +105,9 @@ def main() -> int:
         for cancellation or failure.
     """
     require_root()
+    log_path = configure_runtime_log("bootstrap")
     print("mybootstrap - console/VNC Ubuntu provisioning")
+    print("Installation log: {}".format(log_path))
     print("SSH is not restarted until the final reboot. Keep the VNC console open.\n")
     _preflight_summary()
 
@@ -133,11 +137,14 @@ def main() -> int:
     state = load_state()
     state["fqdn"] = fqdn
     state["backup_dir"] = str(backup_dir)
+    state["last_bootstrap_log"] = str(log_path)
     save_state(state)
 
+    progress("\n==> Packages")
     apt_update_and_packages()
     _checkpoint(state, "packages")
 
+    progress("\n==> Base system")
     disable_automatic_updates(backup_dir)
     configure_locale_and_time()
     configure_hostname(fqdn, backup_dir)
@@ -147,10 +154,12 @@ def main() -> int:
     install_motd(backup_dir)
     _checkpoint(state, "base-system")
 
+    progress("\n==> SysApps")
     install_sysapps()
     _checkpoint(state, "sysapps")
 
     if use_openvpn:
+        progress("\n==> OpenVPN")
         state = configure_openvpn(state)
         if state.get("openvpn_bypassed"):
             _checkpoint(state, "openvpn-bypassed")
@@ -159,15 +168,18 @@ def main() -> int:
             )
         else:
             _checkpoint(state, "openvpn")
+            progress("\n==> Samba")
             state = configure_samba(state, samba_password, backup_dir)
             _checkpoint(state, "samba")
             if use_backup:
+                progress("\n==> Backup CIFS")
                 state = configure_backup(state, backup_dir)
                 _checkpoint(state, "backup-cifs")
     else:
         print("WARNING: OpenVPN skipped, therefore VPN-bound Samba is intentionally not configured.")
     del samba_password
 
+    progress("\n==> Final SSH/UFW access staging")
     state = finalize_access(ssh_port, state, backup_dir)
     _checkpoint(state, "pre-reboot")
 
@@ -191,7 +203,11 @@ if __name__ == "__main__":
         print("\nCancelled by operator.")
         sys.exit(130)
     except Exception as exc:
+        log_event("ERROR: {}".format(exc))
         print("\nERROR: {}".format(exc), file=sys.stderr)
+        log_path = current_log_path()
+        if log_path is not None:
+            print("Installation log: {}".format(log_path), file=sys.stderr)
         print("VNC/local console remains the recovery path. Review backups and state before retrying.", file=sys.stderr)
         if os.environ.get("MYBOOTSTRAP_DEBUG") == "1":
             traceback.print_exc()

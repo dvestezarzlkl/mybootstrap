@@ -49,3 +49,12 @@ Before publishing a code change:
 6. do not claim target/runtime verification until the real VPS postcheck has run
 
 Every meaningful remote ChatGPT change ends as a verified GitHub commit on the agreed branch. A remote commit is not deployment proof.
+
+
+## Runtime state/logging contract
+
+- `/var/lib/mybootstrap/state.json` is non-secret ownership state. Do not infer ownership of unrelated system resources merely because they exist.
+- Managed OpenVPN state must include profile name, unit, config path, normalized config SHA-256 and lifecycle status. A matching active managed unit must not be re-imported or restarted on rerun.
+- Persistent logs live under `/var/log/mybootstrap/` and must remain useful for post-mortem diagnosis without containing secrets.
+- Never log subprocess stdin or OpenVPN private/profile bodies, Samba passwords, CIFS credentials, private SSH material, tokens or equivalent secrets.
+- Long-running bootstrap phases must emit bounded human-readable progress to the console and log so VNC users can distinguish waiting from a hung process.
