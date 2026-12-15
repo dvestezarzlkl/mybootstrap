@@ -7,6 +7,7 @@ client private key, is never logged, and is stored root-only (0600).
 
 import base64
 import binascii
+import hashlib
 import os
 import re
 import sys
@@ -152,6 +153,67 @@ def validate_onefile(text: str) -> List[str]:
     return [parts[0].lower() for parts in directives if parts[0].lower() in DANGEROUS_DIRECTIVES]
 
 
+def _profile_summary_lines(text: str) -> List[str]:
+    """Build a secret-safe summary of one normalized OpenVPN profile.
+
+    Args:
+        text: Validated normalized OpenVPN profile text.
+
+    Returns:
+        Human-readable summary lines containing only non-secret metadata.
+    """
+    directives = _directive_lines(text)
+    names = [parts[0].lower() for parts in directives if parts]
+    remotes = [parts for parts in directives if parts and parts[0].lower() == "remote"]
+    remote = "not found"
+    if remotes:
+        first_remote = remotes[0]
+        remote = " ".join(first_remote[1:4]) if len(first_remote) > 1 else "invalid"
+        if len(remotes) > 1:
+            remote += " (+{} more)".format(len(remotes) - 1)
+    inline = _inline_tags(text)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return [
+        "lines: {}".format(len(normalized.rstrip("\n").splitlines())),
+        "bytes: {}".format(len(normalized.encode("utf-8"))),
+        "remote: {}".format(remote),
+        "inline CA: {}".format("yes" if "ca" in inline else "no"),
+        "inline cert: {}".format("yes" if "cert" in inline else "no"),
+        "inline key: {}".format("yes" if "key" in inline else "no"),
+        "first directive: {}".format(names[0] if names else "none"),
+        "last directive: {}".format(names[-1] if names else "none"),
+        "sha256(normalized): {}".format(digest),
+    ]
+
+
+def _print_profile_summary(text: str) -> None:
+    """Print secret-safe profile metadata after a successful capture.
+
+    Args:
+        text: Validated normalized OpenVPN profile text.
+    """
+    print("Captured profile summary:")
+    for line in _profile_summary_lines(text):
+        print("  {}".format(line))
+
+
+def _prompt_profile_action() -> str:
+    """Ask whether to use, retry, or bypass the captured OpenVPN profile.
+
+    Returns:
+        One of use, retry, or bypass.
+    """
+    while True:
+        raw = input("Profile action [Y=use / N=retry / Q=bypass] (Y): ").strip().lower() or "y"
+        if raw in ("y", "yes"):
+            return "use"
+        if raw in ("n", "no", "r", "retry"):
+            return "retry"
+        if raw in ("q", "quit", "b", "bypass"):
+            return "bypass"
+        print("Choose Y (use), N (retry), or Q (bypass OpenVPN-dependent steps).")
+
 def _read_non_tty_until_marker(marker: str) -> str:
     """Read redirected profile text until an explicit marker line.
 
@@ -277,7 +339,7 @@ def _decode_profile_input(raw: str, mode: str) -> str:
         raise ValueError("Invalid base64/UTF-8 OpenVPN profile")
 
 
-def read_profile_from_console() -> str:
+def read_profile_from_console() -> Optional[str]:
     """Interactively capture and structurally validate one OpenVPN onefile.
 
     TTY/VNC input is hidden only while the clipboard paste is in progress.
@@ -285,10 +347,10 @@ def read_profile_from_console() -> str:
     echo is restored before the operator confirms the captured profile.
 
     Returns:
-        Structurally valid decoded UTF-8 OpenVPN profile text.
+        Structurally valid decoded UTF-8 OpenVPN profile text, or None when
+        the operator explicitly bypasses OpenVPN-dependent bootstrap steps.
 
     Raises:
-        RuntimeError: If the operator rejects the profile and declines retry.
         ValueError: If the selected input format is unknown.
     """
     mode = input("OpenVPN input format [plaintext/base64] (plaintext): ").strip().lower() or "plaintext"
@@ -308,15 +370,17 @@ def read_profile_from_console() -> str:
             print("Captured {} lines / {} bytes. Terminal echo restored.".format(line_count, byte_count))
             validate_onefile(text)
             print("OpenVPN onefile structural validation: OK")
+            _print_profile_summary(text)
         except ValueError as exc:
             print("Captured profile rejected: {}".format(exc))
             if prompt_bool("Paste the profile again?", default=True):
                 continue
-            raise RuntimeError("OpenVPN profile import cancelled")
-        if prompt_bool("Use this captured OpenVPN profile?", default=True):
+            return None
+        action = _prompt_profile_action()
+        if action == "use":
             return text
-        if not prompt_bool("Paste the profile again?", default=True):
-            raise RuntimeError("OpenVPN profile import cancelled")
+        if action == "bypass":
+            return None
 
 def _layout() -> Tuple[Path, str]:
     """Detect the installed OpenVPN systemd client layout.
@@ -334,22 +398,32 @@ def _layout() -> Tuple[Path, str]:
     raise RuntimeError("No supported OpenVPN systemd client template found")
 
 
+def _vpn_like_interfaces() -> Set[str]:
+    """Return currently present Linux tunnel-like interface names.
+
+    Returns:
+        Interface names beginning with tun, tap, or ovpn from sysfs.
+    """
+    root = Path("/sys/class/net")
+    if not root.is_dir():
+        return set()
+    return set(
+        path.name
+        for path in root.iterdir()
+        if path.name.startswith(("tun", "tap", "ovpn"))
+    )
+
+
 def _candidate_vpn_interfaces(before: Set[str]) -> Set[str]:
     """Find tunnel-like interfaces created after starting the selected profile.
 
     Args:
-        before: Interface names present before OpenVPN start.
+        before: Tunnel-like interface names present before OpenVPN start.
 
     Returns:
-        New tunnel/tap/OpenVPN-like interface names.
+        Newly present tunnel/tap/OpenVPN-like interface names.
     """
-    current = set(name for name, _, _ in interface_addresses())
-    return set(
-        name
-        for name in current - before
-        if name.startswith(("tun", "tap", "ovpn"))
-    )
-
+    return _vpn_like_interfaces() - before
 
 def _profile_dev(text: str) -> Optional[str]:
     """Extract a concrete ``dev`` interface name from an OpenVPN profile.
@@ -368,6 +442,56 @@ def _profile_dev(text: str) -> Optional[str]:
             return value
     return None
 
+
+def _journal_vpn_interfaces(unit: str) -> Set[str]:
+    """Extract tunnel-like interface names reported by one OpenVPN unit journal.
+
+    Args:
+        unit: Exact OpenVPN systemd unit name.
+
+    Returns:
+        Tunnel-like interface names mentioned in recent journal output.
+    """
+    process = run(
+        ["journalctl", "-u", unit, "-n", "120", "--no-pager", "-o", "cat"],
+        check=False,
+    )
+    journal_text = "\n".join(
+        part for part in (process.stdout.strip(), process.stderr.strip()) if part
+    )
+    return set(
+        match
+        for match in re.findall(r"\b((?:tun|tap|ovpn)[A-Za-z0-9_.:-]*)\b", journal_text)
+    )
+
+
+def _determine_vpn_interface(unit: str, before: Set[str], text: str) -> Optional[str]:
+    """Determine the interface created or used by one OpenVPN systemd instance.
+
+    OpenVPN chooses the interface. Bootstrap only observes and verifies the
+    result so downstream Samba/UFW/CIFS policy can bind to the same device.
+
+    Args:
+        unit: Exact OpenVPN systemd unit name.
+        before: Tunnel-like interfaces present before starting the unit.
+        text: Validated OpenVPN profile text.
+
+    Returns:
+        Unambiguous interface name, otherwise None.
+    """
+    current = _vpn_like_interfaces()
+    created = current - before
+    if len(created) == 1:
+        return sorted(created)[0]
+    concrete = _profile_dev(text)
+    if concrete and concrete in current:
+        return concrete
+    journal = _journal_vpn_interfaces(unit) & current
+    if len(journal) == 1:
+        return sorted(journal)[0]
+    if len(current) == 1:
+        return sorted(current)[0]
+    return None
 
 def _service_failure_details(unit: str) -> str:
     """Collect bounded systemd diagnostics for a failed OpenVPN instance.
@@ -419,7 +543,7 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
     config_path = config_dir / (profile + ".conf")
     unit = unit_template.format(profile)
 
-    text = ""
+    text = None  # type: Optional[str]
     if config_path.exists():
         print("Existing OpenVPN profile found: {}".format(config_path))
         existing_text = config_path.read_text(encoding="utf-8")
@@ -437,10 +561,21 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
             text = existing_text
         else:
             if not prompt_bool("Replace it from console input?", default=True):
-                raise RuntimeError("OpenVPN profile replacement cancelled")
+                print("OpenVPN bypassed by operator.")
+                run(["systemctl", "disable", "--now", unit], check=False)
+                run(["systemctl", "reset-failed", unit], check=False)
+                state["openvpn_bypassed"] = True
+                return state
             text = read_profile_from_console()
     else:
         text = read_profile_from_console()
+
+    if text is None:
+        print("OpenVPN bypassed by operator; dependent Samba/CIFS steps will be skipped.")
+        run(["systemctl", "disable", "--now", unit], check=False)
+        run(["systemctl", "reset-failed", unit], check=False)
+        state["openvpn_bypassed"] = True
+        return state
 
     hooks = validate_onefile(text)
     if hooks:
@@ -455,7 +590,7 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
     else:
         os.chmod(str(config_path), 0o600)
 
-    before = set(name for name, _, _ in interface_addresses())
+    before = _vpn_like_interfaces()
     run(["systemctl", "daemon-reload"])
     started = run(["systemctl", "enable", "--now", unit], check=False)
     if started.returncode != 0:
@@ -468,14 +603,11 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
         )
 
     deadline = time.time() + 30.0
-    candidates = set()  # type: Set[str]
-    concrete_dev = _profile_dev(text)
+    interface = None  # type: Optional[str]
     while time.time() < deadline:
         if service_active(unit):
-            candidates = _candidate_vpn_interfaces(before)
-            if concrete_dev and any(name == concrete_dev for name, _, _ in interface_addresses()):
-                candidates.add(concrete_dev)
-            if candidates:
+            interface = _determine_vpn_interface(unit, before, text)
+            if interface:
                 break
         time.sleep(1.0)
     if not service_active(unit):
@@ -484,21 +616,15 @@ def configure_openvpn(state: Dict[str, object]) -> Dict[str, object]:
                 _service_failure_details(unit)
             )
         )
-
-    if len(candidates) != 1:
-        available = sorted(
-            set(name for name, _, _ in interface_addresses() if name.startswith(("tun", "tap", "ovpn")))
+    if not interface:
+        available = sorted(_vpn_like_interfaces())
+        raise RuntimeError(
+            "OpenVPN is active but its interface cannot be determined automatically. "
+            "Visible VPN-like interfaces: {}.\n{}".format(
+                ", ".join(available) if available else "none",
+                _service_failure_details(unit),
+            )
         )
-        if len(available) == 1:
-            candidates = set(available)
-        else:
-            print("VPN-like interfaces: {}".format(", ".join(available) if available else "none"))
-            selected = input("VPN interface for this profile: ").strip()
-            if selected not in available:
-                raise RuntimeError("Cannot determine a verified OpenVPN interface")
-            candidates = set([selected])
-
-    interface = sorted(candidates)[0]
     state["openvpn_profile"] = profile
     state["openvpn_unit"] = unit
     state["openvpn_config"] = str(config_path)

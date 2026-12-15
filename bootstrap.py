@@ -152,12 +152,18 @@ def main() -> int:
 
     if use_openvpn:
         state = configure_openvpn(state)
-        _checkpoint(state, "openvpn")
-        state = configure_samba(state, samba_password, backup_dir)
-        _checkpoint(state, "samba")
-        if use_backup:
-            state = configure_backup(state, backup_dir)
-            _checkpoint(state, "backup-cifs")
+        if state.get("openvpn_bypassed"):
+            _checkpoint(state, "openvpn-bypassed")
+            print(
+                "WARNING: OpenVPN bypassed; VPN-bound Samba and backup CIFS are intentionally skipped."
+            )
+        else:
+            _checkpoint(state, "openvpn")
+            state = configure_samba(state, samba_password, backup_dir)
+            _checkpoint(state, "samba")
+            if use_backup:
+                state = configure_backup(state, backup_dir)
+                _checkpoint(state, "backup-cifs")
     else:
         print("WARNING: OpenVPN skipped, therefore VPN-bound Samba is intentionally not configured.")
     del samba_password

@@ -14,7 +14,15 @@ from unittest import mock
 
 from mybootstrap.cifs import _legacy_shutdown_script, _mounted_source, parse_fstab, render_entry
 from mybootstrap.common import resolve_addresses, unit_file_exists, validate_fqdn, validate_port, validate_profile_name
-from mybootstrap.openvpn import _layout, _read_hidden_tty_paste, _service_failure_details, validate_onefile
+from mybootstrap.openvpn import (
+    _determine_vpn_interface,
+    _layout,
+    _profile_summary_lines,
+    _prompt_profile_action,
+    _read_hidden_tty_paste,
+    _service_failure_details,
+    validate_onefile,
+)
 from mybootstrap.samba import render_config
 from mybootstrap.system import _comment_global_sshd_directives, _rewrite_global_sshd_directives, _version_tuple
 
@@ -120,6 +128,68 @@ class OpenVpnTests(unittest.TestCase):
             os.close(slave_fd)
             os.close(master_fd)
 
+    def test_profile_summary_is_secret_safe(self) -> None:
+        """Expose useful metadata and normalized hash without private-key payload."""
+        text = """client
+remote new21.dvestezar.cz 1194
+<ca>
+CA-DATA
+</ca>
+<cert>
+CERT-DATA
+</cert>
+<key>
+VERY-SECRET-KEY-DATA
+</key>
+nobind
+"""
+        summary = "\n".join(_profile_summary_lines(text))
+        self.assertIn("remote: new21.dvestezar.cz 1194", summary)
+        self.assertIn("inline CA: yes", summary)
+        self.assertIn("inline cert: yes", summary)
+        self.assertIn("inline key: yes", summary)
+        self.assertIn("first directive: client", summary)
+        self.assertIn("last directive: nobind", summary)
+        self.assertRegex(summary, r"sha256\(normalized\): [0-9a-f]{64}")
+        self.assertNotIn("VERY-SECRET-KEY-DATA", summary)
+
+    def test_profile_action_yes_no_quit_contract(self) -> None:
+        """Map Y to use, N to retry, and Q to bypass."""
+        for entered, expected in (("y", "use"), ("n", "retry"), ("q", "bypass")):
+            with mock.patch("builtins.input", return_value=entered):
+                self.assertEqual(_prompt_profile_action(), expected)
+
+    def test_interface_detection_prefers_new_openvpn_device(self) -> None:
+        """Observe the interface OpenVPN created instead of asking the operator."""
+        with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0", "tun9"])):
+            detected = _determine_vpn_interface(
+                "openvpn-client@test.service",
+                set(["tun9"]),
+                "client\nremote vpn.example.com 1194\ndev tun\n",
+            )
+        self.assertEqual(detected, "tun0")
+
+    def test_interface_detection_uses_unit_journal_when_not_new(self) -> None:
+        """Bind an existing tunnel to its unit using OpenVPN journal evidence."""
+        with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0", "tun9"])):
+            with mock.patch("mybootstrap.openvpn._journal_vpn_interfaces", return_value=set(["tun9"])):
+                detected = _determine_vpn_interface(
+                    "openvpn-client@test.service",
+                    set(["tun0", "tun9"]),
+                    "client\nremote vpn.example.com 1194\ndev tun\n",
+                )
+        self.assertEqual(detected, "tun9")
+
+    def test_interface_detection_refuses_ambiguous_runtime(self) -> None:
+        """Return no interface when multiple tunnels cannot be tied to the unit."""
+        with mock.patch("mybootstrap.openvpn._vpn_like_interfaces", return_value=set(["tun0", "tun9"])):
+            with mock.patch("mybootstrap.openvpn._journal_vpn_interfaces", return_value=set()):
+                detected = _determine_vpn_interface(
+                    "openvpn-client@test.service",
+                    set(["tun0", "tun9"]),
+                    "client\nremote vpn.example.com 1194\ndev tun\n",
+                )
+        self.assertIsNone(detected)
     def test_valid_inline_client_profile(self) -> None:
         """Accept a self-contained certificate client profile."""
         text = """client
